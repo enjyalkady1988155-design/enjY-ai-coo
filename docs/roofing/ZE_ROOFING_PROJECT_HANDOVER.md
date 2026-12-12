@@ -60,3 +60,29 @@ Do not activate or publish the workflow until all of the following are evidenced
 ## Current repository status
 
 This file is a sanitized status/handover record only. It does not claim that the live n8n workflows, credentials, customer records, or Gmail data have been exported or uploaded. Secrets, tokens, OAuth material, customer data, and mailbox contents must never be committed to this repository.
+
+## 2026-12-12 — Recovery checkpoint and outstanding release blockers
+
+### Newly verified local recovery package
+- A handover archive was created on the authorized Windows device at `D:\Enjy_Workspace\Downloads\ZE_n8n_Workflows_Handover_20261212.zip`.
+- Recorded size: 250,908 bytes. Recorded SHA-256: `fdd31c965417207da459f53f90ec93d41996732c9be055cc28a5a12f0181fc62`.
+- Package validation recorded: outer ZIP CRC PASS; nested ZIP CRC PASS; 18 cloud workflow JSON files; 117 legacy mixed workflow JSON files; 2 local workflow exports, both inactive; six payload hashes verified.
+- The package intentionally excludes CRM/lead datasets, database files, and credential stores. It has not been uploaded to this public repository.
+
+### Current access and repository boundary
+- On 2026-12-12, Desktop Commander reported the registered device `Fattouh` as offline (last seen 30 minutes earlier). Local project inspection, package transfer, and local tests are therefore blocked until the device reconnects.
+- The local `ZE_Outsource` directory was previously confirmed not to be a Git repository; GitHub CLI was not installed. No local project source push is evidenced.
+- This GitHub file remains a sanitized handover only. The repository does not contain the recovered n8n workflow exports or a complete runnable project.
+- The separate canonical repository path recorded in Notion as `alkadyenjy2/ze-outsourcing-ai-ops` returned GitHub 404 through the connected integration during this checkpoint; its accessibility and current contents are UNVERIFIED. Do not infer that it was updated.
+
+### Remaining work — RELEASE HOLD
+1. Reconnect the authorized Windows device and inspect the source trees and archive contents selectively.
+2. Complete secret and PII scanning before any public upload; prior credential-object counts were 96 in the cloud archive and 222 in the legacy archive, and the prior key-pattern scan was not a complete secrets audit.
+3. Select only verified Roofing workflows; review nodes, webhooks, credential references, external writes, tenant boundaries, idempotency, suppression and approval gates.
+4. Restore n8n Cloud execution entitlement or establish a verified local test environment; current n8n execution access is not proven.
+5. Import only reviewed workflows into a non-production target, remap credentials without exporting secrets, run synthetic tests, and verify results.
+6. Upload only sanitized source and approved workflow artifacts to the confirmed canonical GitHub repository; run tests and verify commit/file readback.
+7. Keep all workflows inactive and outbound email disabled until explicit production approval and end-to-end acceptance evidence exist.
+
+### Safety disposition
+No workflow import, activation, publication, live execution, outbound email, or production data write is evidenced by this checkpoint. The recovered archive exists on the local device only; no download/share link is claimed.
