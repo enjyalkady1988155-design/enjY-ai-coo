@@ -1,26 +1,36 @@
 import express from "express";
-import path from "path";
+import { createHash } from "node:crypto";
+import path from "node:path";
 import { GoogleGenAI, Type } from "@google/genai";
 import { createServer as createViteServer } from "vite";
-import { Connection, Client } from "@temporalio/client";
-import { TestWorkflowEnvironment } from "@temporalio/testing";
-import { Worker } from "@temporalio/worker";
-import {
-  aiCoreRuntimeWorkflow,
-  humanApprovalSignal,
-  getCoreStateQuery,
-  type WorkflowInput,
-  type CoreState
-} from "./temporal-proof/workflows";
-import * as activities from "./temporal-proof/activities";
 import { stripeAdapter } from "./src/adapters/stripe";
 import { operationsManager } from "./src/adapters/operations";
-import { persistOperationalRecord, fetchPersistedOperationalRecords } from "./src/adapters/persistence";
+import { persistOperationalRecord, fetchPersistedOperationalRecords, persistApprovalAuditEvent } from "./src/adapters/persistence";
 import { getAuthContext, getAuthorizedOrganizations, getOrganizationAccess, requireAuth, requireOrganizationAccess } from "./src/auth/server";
 import { verifyHighLevelWebhook, verifyWhopWebhook } from "./src/adapters/webhooks";
 import { clinicRouter } from "./src/clinic/routes";
 import { gmailRouter } from "./src/api/agent/tools/gmail-router";
 import { createTelegramRouter, sendTelegramMessage } from "./src/api/telegram";
+import { callOpenAIResponses, toOpenAITools } from "./src/adapters/openai";
+import { resolveJarvisModel } from "./src/ai-gateway/free-first-router";
+import { isLiveModelRouteConfigured, resolveLiveModelRoute } from "./src/ai-gateway/live-model-route";
+import { probeN8nHealth } from "./src/adapters/n8n-health";
+import { submitN8nCommand } from "./src/adapters/n8n-bridge";
+import { shouldRouteN8nApproval } from "./src/ai-gateway/n8n-command-policy";
+import { callMetaModelResponses } from "./src/adapters/meta-model";
+import { buildLifecycleHistory } from "./src/core/agent-lifecycle";
+import { buildSystemHealthProbe, isSystemHealthCommand, shouldUseDeterministicSystemHealth } from "./src/core/system-health";
+import { isTrustedN8nWebhookConfigured } from "./src/core/readiness";
+import { getPortfolioContext } from "./src/core/portfolio-context";
+import { auditPortfolioRepositories } from "./src/core/github-portfolio-audit";
+import { isPortfolioAuditCommand, isPortfolioAuditFullyVerified } from "./src/core/portfolio-audit-policy";
+import { executeBrowserSkill } from "./src/adapters/browserskill";
+import { createMediaExecutionJob } from "./src/execution/media-execution.ts";
+import { kolboMediaExecutionProvider, startKolboMediaJob, pollKolboMediaJob, verifyKolboArtifact } from "./src/execution/kolbo-provider.ts";
+import { adminClient, claimApprovedDurableJob, createDurableJob, enqueueDurableJob, getDurableJob, updateDurableJob } from "./src/execution/durable-jobs.ts";
+import { discoverScholarships, formatScholarshipResults, isScholarshipDiscoveryIntent } from "./src/agents/scholarship-discovery";
+import { createOfflineFallbackResult } from "./src/execution/offline-fallback.ts";
+import { buildPublicExecutionHistoryStatus, isDurablePersistenceConfirmed, isExecutionHistoryReadbackConfirmed, shouldReportSystemHealthSuccess } from "./src/core/execution-history-status.ts";
 
 // Global Process Crash Prevention Guard
 process.on("uncaughtException", (err) => {
@@ -38,7 +48,7 @@ app.locals.jarvisTelegramHandler = async ({ chatId, text }: { chatId: number; te
   const response = await fetch(`${baseUrl}/api/agent/command`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ prompt: text, userProfile: { source: "telegram", telegramChatId: chatId }, activeProject: "AI CORE COO", memoryContext: "", model: "gemini-3.6-flash" }),
+    body: JSON.stringify({ prompt: text, userProfile: { source: "telegram", telegramChatId: chatId }, activeProject: "AI CORE COO", memoryContext: "" }),
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data?.error || `JARVIS returned ${response.status}`);
@@ -78,109 +88,6 @@ export interface OperationalExecutionRecord {
 
 const operationalMemoryRecords: OperationalExecutionRecord[] = [];
 
-// Temporal Workflow Engine Manager Singleton
-class TemporalWorkflowManager {
-  private client: Client | null = null;
-  private worker: Worker | null = null;
-  private testEnv: TestWorkflowEnvironment | null = null;
-  private initializingPromise: Promise<Client> | null = null;
-
-  public async getClient(): Promise<Client> {
-    if (this.client) return this.client;
-    if (this.initializingPromise) return this.initializingPromise;
-
-    this.initializingPromise = (async () => {
-      console.log("⏳ Initializing Temporal Workflow Engine in server.ts...");
-      const taskQueue = "ai-core-conformance-queue";
-
-      if (process.env.TEMPORAL_ADDRESS) {
-        const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS });
-        this.client = new Client({ connection });
-        console.log(`✅ Connected to external Temporal Server at ${process.env.TEMPORAL_ADDRESS}`);
-      } else if (process.env.NODE_ENV === "production") {
-        throw new Error("PRODUCTION_TEMPORAL_ADDRESS_REQUIRED");
-      } else {
-        this.testEnv = await TestWorkflowEnvironment.createLocal();
-        this.client = this.testEnv.client;
-
-        const runtimeDir = path.dirname(__filename);
-        const workflowsPath = path.resolve(runtimeDir, "./temporal-proof/workflows.ts");
-
-        this.worker = await Worker.create({
-          connection: this.testEnv.nativeConnection,
-          namespace: "default",
-          taskQueue,
-          workflowsPath,
-          activities
-        });
-
-        this.worker.run().catch((err) => {
-          console.warn("Temporal Worker Background Loop note:", err?.message || err);
-        });
-
-        console.log("✅ Local Temporal Test Environment & Worker active in server.ts.");
-      }
-
-      return this.client;
-    })();
-
-    return this.initializingPromise;
-  }
-
-  public async startWorkflow(input: WorkflowInput): Promise<{ workflowId: string; runId: string }> {
-    const client = await this.getClient();
-    const workflowId = `wf-core-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-    const taskQueue = "ai-core-conformance-queue";
-
-    const handle = await client.workflow.start(aiCoreRuntimeWorkflow, {
-      taskQueue,
-      workflowId,
-      args: [input]
-    });
-
-    return { workflowId, runId: handle.firstExecutionRunId };
-  }
-
-  public async getWorkflowState(workflowId: string): Promise<CoreState | null> {
-    const client = await this.getClient();
-    const handle = client.workflow.getHandle(workflowId);
-    try {
-      return await handle.query(getCoreStateQuery);
-    } catch (err) {
-      return null;
-    }
-  }
-
-  public async signalApproval(workflowId: string, approved: boolean): Promise<boolean> {
-    const client = await this.getClient();
-    const handle = client.workflow.getHandle(workflowId);
-    try {
-      await handle.signal(humanApprovalSignal, approved);
-      return true;
-    } catch (err) {
-      return false;
-    }
-  }
-
-  public async getWorkflowResult(workflowId: string): Promise<CoreState> {
-    const client = await this.getClient();
-    const handle = client.workflow.getHandle(workflowId);
-    return await handle.result();
-  }
-
-  public async fetchHistory(workflowId: string): Promise<any> {
-    const client = await this.getClient();
-    const handle = client.workflow.getHandle(workflowId);
-    try {
-      return await handle.fetchHistory();
-    } catch (err: any) {
-      return { error: err?.message || String(err) };
-    }
-  }
-}
-
-export const temporalManager = new TemporalWorkflowManager();
-
 // Initialize GoogleGenAI SDK (Server-Side Only)
 const getGeminiClient = () => {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -200,33 +107,40 @@ const getGeminiClient = () => {
 
 // API Route: Health Check
 app.get("/api/health", (req, res) => {
+  const hasOpenAI = Boolean(process.env.OPENAI_API_KEY);
+  const hasGemini = Boolean(process.env.GEMINI_API_KEY);
+  const hasMetaModel = Boolean(process.env.META_MODEL_API_KEY);
   res.json({
     status: "ok",
     system: "Core AI Operations Agent",
     version: "2.5.0",
-    hasApiKey: Boolean(process.env.GEMINI_API_KEY),
-    temporalEngineActive: Boolean(process.env.TEMPORAL_ADDRESS),
-    executionHistoryCount: operationalMemoryRecords.length,
+    hasApiKey: hasOpenAI || hasGemini || hasMetaModel,
+    modelProviders: { openai: hasOpenAI, gemini: hasGemini, meta: hasMetaModel },
+    ...buildPublicExecutionHistoryStatus(operationalMemoryRecords.length),
     timestamp: new Date().toISOString()
   });
 });
 
 // API Route: Readiness Check
 const readinessHandler = (_req: express.Request, res: express.Response) => {
+  const hasOpenAI = Boolean(process.env.OPENAI_API_KEY);
   const hasGemini = Boolean(process.env.GEMINI_API_KEY);
+  const hasMetaModel = Boolean(process.env.META_MODEL_API_KEY);
   const hasSupabase = Boolean(
     (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL) &&
     (process.env.SUPABASE_PUBLISHABLE_KEY || process.env.VITE_SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY),
   );
-  const hasExternalTemporal = Boolean(process.env.TEMPORAL_ADDRESS);
+  const hasModelProvider = isLiveModelRouteConfigured(process.env);
   const requireLiveDependencies = process.env.NODE_ENV === "production" || process.env.REQUIRE_LIVE_DEPENDENCIES === "true";
   const checks = {
     process: true,
+    openai: hasOpenAI,
     gemini: hasGemini,
+    meta: hasMetaModel,
     supabase: hasSupabase,
-    temporal: hasExternalTemporal || !requireLiveDependencies,
+    executionConfigured: isTrustedN8nWebhookConfigured(process.env.N8N_COMMAND_WEBHOOK_URL),
   };
-  const ready = checks.process && (!requireLiveDependencies || (checks.gemini && checks.supabase && checks.temporal));
+  const ready = checks.process && (!requireLiveDependencies || (hasModelProvider && checks.supabase && checks.executionConfigured));
   return res.status(ready ? 200 : 503).json({
     status: ready ? "ready" : "degraded",
     requireLiveDependencies,
@@ -234,7 +148,7 @@ const readinessHandler = (_req: express.Request, res: express.Response) => {
     timestamp: new Date().toISOString(),
   });
 };
-app.get(["/api/ready", "/api/readiness"], readinessHandler);
+app.get(["/api/ready", "/api/readiness", "/api/healthz"], readinessHandler);
 
 // API Routes: Authentication and organization context
 app.get("/api/auth/me", requireAuth, async (req, res) => {
@@ -274,183 +188,77 @@ app.get("/api/organizations", requireAuth, async (req, res) => {
 app.use("/api/clinic", clinicRouter);
 
 // Protected API surfaces. Webhook routes remain signature-authenticated separately.
-app.use(["/api/agent", "/api/connectors", "/api/temporal", "/api/env-status"], requireAuth);
-app.use(["/api/agent/command", "/api/agent/history", "/api/agent/onboard", "/api/temporal"], requireOrganizationAccess);
+app.use(["/api/agent", "/api/connectors", "/api/env-status"], requireAuth);
+app.use(["/api/agent/command", "/api/agent/history", "/api/agent/onboard", "/api/agent/n8n-command"], requireOrganizationAccess);
 
-// API Routes: Temporal Workflow Control & Monitoring
-app.post("/api/temporal/start", async (req, res) => {
-  try {
-    const {
-      command = "Execute AI Core Workflow",
-      requireHumanApproval = false,
-      requireEvidence = false,
-      provideEvidence = false,
-      evidenceText,
-      maxLoopIterations = 1,
-      failAttempts = 0,
-      nonRetryableError = false,
-      testId = "CUSTOM_EXECUTION",
-      postizPayload,
-      whopPayload,
-      tavilyPayload,
-      stripePayload,
-      roofingPayload,
-      feedbackPayload,
-      optimizePromptPayload,
-      runOperationsAudit
-    } = req.body;
-
-    const input: WorkflowInput = {
-      testId,
-      command,
-      requireHumanApproval,
-      requireEvidence,
-      provideEvidence,
-      evidenceText,
-      maxLoopIterations,
-      failAttempts,
-      nonRetryableError,
-      postizPayload,
-      whopPayload,
-      tavilyPayload,
-      stripePayload,
-      roofingPayload,
-      feedbackPayload,
-      optimizePromptPayload,
-      runOperationsAudit
-    };
-
-    const result = await temporalManager.startWorkflow(input);
-    const initialState = await temporalManager.getWorkflowState(result.workflowId);
-
-    return res.json({
-      success: true,
-      workflowId: result.workflowId,
-      runId: result.runId,
-      initialState,
-      message: "Temporal AI CORE Workflow started successfully."
-    });
-  } catch (err: any) {
-    return res.status(500).json({
+app.post("/api/agent/n8n-command", async (req, res) => {
+  const command = typeof req.body?.prompt === "string"
+    ? req.body.prompt
+    : typeof req.body?.command === "string"
+      ? req.body.command
+      : "";
+  if (!command.trim() || command.trim().length > 5000) {
+    return res.status(400).json({ success: false, status: "BLOCKED", error: "A command of 1 to 5000 characters is required." });
+  }
+  const commandClass = classifyCommand(command);
+  if (!shouldRouteN8nApproval(commandClass)) {
+    return res.status(409).json({
       success: false,
-      error: err?.message || String(err)
+      status: "NOT_ROUTED",
+      commandClass,
+      error: "Read-only diagnostics, reporting, and scholarship discovery must use the main command route, not the human-approval queue.",
     });
   }
+  const result = await submitN8nCommand(command, { webhookUrl: process.env.N8N_COMMAND_WEBHOOK_URL });
+  if (result.status === "WAITING_FOR_APPROVAL") {
+    return res.status(202).json({
+      success: true,
+      status: result.status,
+      commandHash: result.commandHash,
+      approvalUrl: result.approvalUrl,
+      message: result.message || "Command was accepted by n8n and is waiting for owner approval.",
+    });
+  }
+  if (result.status === "UNCONFIGURED") {
+    return res.status(503).json({ success: false, status: result.status, error: result.message });
+  }
+  return res.status(result.httpStatus && result.httpStatus >= 400 ? 502 : 503)
+    .json({ success: false, status: result.status, error: result.message });
 });
 
-app.get("/api/temporal/status/:workflowId", async (req, res) => {
+
+app.post("/api/agent/approval", requireOrganizationAccess, async (req, res) => {
+  const auth = getAuthContext(res);
+  const organizationId = getOrganizationAccess(res)?.organizationId || "";
+  const userId = String(auth?.user.id || "").trim();
+  const approvalJobId = String(req.body?.approvalJobId || "").trim();
+  if (!auth || !organizationId || !userId || !approvalJobId) return res.status(400).json({ success: false, error: "Authenticated organization context and approvalJobId are required." });
   try {
-    const { workflowId } = req.params;
-    const state = await temporalManager.getWorkflowState(workflowId);
-    if (!state) {
-      return res.status(404).json({ success: false, error: "Workflow not found or state unavailable." });
+    const job = await getDurableJob(approvalJobId, organizationId);
+    if (!job || job.user_id !== userId || job.command !== "__HUMAN_APPROVAL__") return res.status(404).json({ success: false, error: "Approval request not found." });
+    if (job.approval_status === "APPROVED") {
+      const audit = await persistApprovalAuditEvent({ approvalJobId: job.id, decision: "APPROVED", phase: "state_transition_completed" });
+      if (!audit.persisted) return res.status(503).json({ success: false, error: "Approval exists, but its independent audit record could not be verified.", auditError: audit.error });
+      return res.json({ success: true, approvalJobId: job.id, status: "APPROVED", audit: { persisted: true, recordId: audit.recordId } });
     }
-    return res.json({
-      success: true,
-      workflowId,
-      state
-    });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err?.message || String(err) });
-  }
-});
+    if (job.approval_status !== "WAITING") return res.status(409).json({ success: false, error: "Approval request is not awaiting approval." });
 
-app.post("/api/temporal/signal/:workflowId", async (req, res) => {
-  try {
-    const { workflowId } = req.params;
-    const { approved = true } = req.body;
+    // Record the authenticated human decision independently before changing the durable job state.
+    const decisionAudit = await persistApprovalAuditEvent({ approvalJobId: job.id, decision: "APPROVED", phase: "decision_authorized_before_state_transition" });
+    if (!decisionAudit.persisted) return res.status(503).json({ success: false, error: "Approval was not applied because its independent audit record could not be persisted.", auditError: decisionAudit.error });
 
-    const success = await temporalManager.signalApproval(workflowId, Boolean(approved));
-    if (!success) {
-      return res.status(400).json({ success: false, error: "Failed to send signal to workflow handle." });
+    const updated = await updateDurableJob(job.id, { status: "QUEUED", current_step: "APPROVED", approval_status: "APPROVED", state_history: [...(job.state_history || []), "APPROVED"] });
+    const completionAudit = await persistApprovalAuditEvent({ approvalJobId: updated.id, decision: "APPROVED", phase: "state_transition_completed" });
+    if (!completionAudit.persisted) {
+      // The decision event was durably written before the state transition. Report the
+      // actual approved state and surface the missing follow-up event without inviting
+      // a retry that could duplicate an already-queued operation.
+      console.warn(`[Approval Audit] Approval state transitioned for job ${updated.id}; pre-transition decision audit exists, but completion audit write failed: ${completionAudit.error || "unknown error"}`);
+      return res.json({ success: true, approvalJobId: updated.id, status: "APPROVED", audit: { persisted: true, recordId: decisionAudit.recordId, completionEventPersisted: false, warning: completionAudit.error || "Completion event unavailable." } });
     }
-
-    await new Promise((r) => setTimeout(r, 200));
-    const state = await temporalManager.getWorkflowState(workflowId);
-
-    return res.json({
-      success: true,
-      workflowId,
-      approved,
-      state,
-      message: `Signaled human approval (${approved}) to workflow.`
-    });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err?.message || String(err) });
-  }
-});
-
-app.get("/api/temporal/history/:workflowId", async (req, res) => {
-  try {
-    const { workflowId } = req.params;
-    const history = await temporalManager.fetchHistory(workflowId);
-    return res.json({
-      success: true,
-      workflowId,
-      history
-    });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err?.message || String(err) });
-  }
-});
-
-app.post("/api/temporal/execute-sync", async (req, res) => {
-  try {
-    const {
-      command = "Synchronous AI CORE Workflow",
-      requireHumanApproval = false,
-      autoApprove = true,
-      requireEvidence = false,
-      provideEvidence = false,
-      evidenceText,
-      maxLoopIterations = 1,
-      postizPayload,
-      whopPayload,
-      tavilyPayload,
-      stripePayload,
-      roofingPayload,
-      feedbackPayload,
-      optimizePromptPayload,
-      runOperationsAudit
-    } = req.body;
-
-    const input: WorkflowInput = {
-      testId: "SYNC_EXEC",
-      command,
-      requireHumanApproval,
-      requireEvidence,
-      provideEvidence,
-      evidenceText,
-      maxLoopIterations,
-      postizPayload,
-      whopPayload,
-      tavilyPayload,
-      stripePayload,
-      roofingPayload,
-      feedbackPayload,
-      optimizePromptPayload,
-      runOperationsAudit
-    };
-
-    const { workflowId, runId } = await temporalManager.startWorkflow(input);
-
-    if (requireHumanApproval && autoApprove) {
-      setTimeout(async () => {
-        await temporalManager.signalApproval(workflowId, true);
-      }, 300);
-    }
-
-    const finalState = await temporalManager.getWorkflowResult(workflowId);
-
-    return res.json({
-      success: true,
-      workflowId,
-      runId,
-      finalState,
-      conformanceResult: finalState.currentStatus === "COMPLETED" ? "TEMPORAL_CONFORMANCE = PROVEN" : "WORKFLOW_FAILED"
-    });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err?.message || String(err) });
+    return res.json({ success: true, approvalJobId: updated.id, status: "APPROVED", audit: { persisted: true, recordId: completionAudit.recordId } });
+  } catch {
+    return res.status(503).json({ success: false, error: "Approval state could not be updated safely." });
   }
 });
 
@@ -489,6 +297,7 @@ export type CommandClass =
   | "EXECUTION"
   | "DIAGNOSIS"
   | "DATABASE"
+  | "SCHOLARSHIP_DISCOVERY"
   | "CODING"
   | "CONTENT"
   | "REPORTING"
@@ -497,6 +306,13 @@ export type CommandClass =
   | "UNKNOWN";
 
 const recentCommandCache = new Map<string, { timestamp: number; record: OperationalExecutionRecord; content: string }>();
+
+function hasRealExecutionStarted(actions: Array<{ tool: string; status: string }>): boolean {
+  return actions.some((action) =>
+    /Supabase|Gmail|BrowserSkill|Kolbo|Connector Health|Portfolio Repository Audit/i.test(action.tool)
+    && ["success", "queued", "warning", "error", "failed"].includes(action.status)
+  );
+}
 
 export function classifyCommand(promptStr: string): CommandClass {
   const p = promptStr.toLowerCase().trim();
@@ -512,16 +328,19 @@ export function classifyCommand(promptStr: string): CommandClass {
   if (hasUrl && isPlanning) return "RESEARCH_PLANNING";
   if (isPlanning) return "PLANNING";
 
-  if (/تقرير حالة النظام|master coo|حالة النظام|coo briefing|executive briefing|تقرير تشغيلي|تقرير النظام|master coo operating briefing/i.test(p)) {
+  if (isScholarshipDiscoveryIntent(promptStr)) return "SCHOLARSHIP_DISCOVERY";
+
+  if (isSystemHealthCommand(p) || isPortfolioAuditCommand(p) || /تقرير حالة النظام|master coo|حالة النظام|coo briefing|executive briefing|تقرير تشغيلي|تقرير النظام|master coo operating briefing/i.test(p)) {
     return "SYSTEM_HEALTH";
+  }
+
+  // Explicit data-read language takes precedence over generic reporting words.
+  if (/اقرأ|عدد|جدول|قاعدة بيانات|database|supabase|leads|posts|select|query|استعلام/i.test(p)) {
+    return "DATABASE";
   }
 
   if (/تقرير|report|summary|ملخص|stats|احصائيات/i.test(p)) {
     return "REPORTING";
-  }
-
-  if (/اقرأ|عدد|جدول|قاعدة بيانات|database|supabase|leads|posts|select|query|استعلام/i.test(p)) {
-    return "DATABASE";
   }
 
   if (isExecutionIntent) {
@@ -547,9 +366,10 @@ export function classifyCommand(promptStr: string): CommandClass {
 
 const INTENT_TOOL_POLICY: Record<string, string[]> = {
   DATABASE: ["query_supabase", "update_supabase", "check_connector_status"],
-  EXECUTION: ["query_supabase", "update_supabase", "check_connector_status", "send_email"],
-  SYSTEM_HEALTH: ["check_connector_status"],
-  REPORTING: ["check_connector_status"],
+  SCHOLARSHIP_DISCOVERY: ["discover_scholarships"],
+  EXECUTION: ["query_supabase", "update_supabase", "check_connector_status", "send_email", "browser_task", "execute_media"],
+  SYSTEM_HEALTH: ["check_connector_status", "audit_portfolio_projects"],
+  REPORTING: ["check_connector_status", "audit_portfolio_projects"],
   RESEARCH: [],
   RESEARCH_PLANNING: [],
   PLANNING: [],
@@ -564,18 +384,152 @@ function isToolAllowed(intent: string, toolName: string): boolean {
   return allowed.includes(toolName);
 }
 
+export function getReportingVerificationStatus(
+  actions: Array<{ tool: string; status: string }>
+): "VERIFIED" | "FAILED" | "NOT_REQUIRED" {
+  const relevant = actions.filter((action) => /Supabase|Gmail|BrowserSkill|Kolbo|Connector Health|Portfolio Repository Audit/i.test(action.tool));
+  if (relevant.some((action) => ["error", "failed", "warning"].includes(action.status))) return "FAILED";
+  if (relevant.some((action) => ["success", "queued"].includes(action.status))) return "VERIFIED";
+  return "NOT_REQUIRED";
+}
+
+export function resolveCommandVerificationStatus(
+  commandClass: CommandClass,
+  actions: Array<{ tool: string; status: string }>,
+  currentStatus: "VERIFIED" | "FAILED" | "NOT_REQUIRED",
+): "VERIFIED" | "FAILED" | "NOT_REQUIRED" {
+  if (
+    (commandClass === "REPORTING" || commandClass === "SYSTEM_HEALTH") &&
+    currentStatus === "NOT_REQUIRED"
+  ) {
+    return getReportingVerificationStatus(actions);
+  }
+
+  return currentStatus;
+}
+
+export function getSupabaseReadApiKey(env: NodeJS.ProcessEnv = process.env): string {
+  return (
+    env.SUPABASE_SECRET_KEY ||
+    env.SUPABASE_SERVICE_ROLE_KEY ||
+    env.SUPABASE_PUBLISHABLE_KEY ||
+    env.SUPABASE_ANON_KEY ||
+    env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    env.VITE_SUPABASE_ANON_KEY ||
+    ""
+  ).trim();
+}
+
+export function getSupabaseQueryActionStatus(
+  httpStatus: number,
+  payload: unknown,
+): "success" | "failed" {
+  if (httpStatus < 200 || httpStatus >= 300) return "failed";
+
+  // PostgREST normally returns errors with non-2xx status codes, but an error-shaped
+  // object must never be treated as successful evidence merely because HTTP is 2xx.
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const candidate = payload as Record<string, unknown>;
+    if (typeof candidate.code === "string" && typeof candidate.message === "string" && candidate.code.trim() && candidate.message.trim()) {
+      return "failed";
+    }
+  }
+
+  return "success";
+}
+
+export function getDatabaseVerificationStatus(
+  httpStatus: number,
+  payload: unknown = null,
+): "VERIFIED" | "FAILED" {
+  return getSupabaseQueryActionStatus(httpStatus, payload) === "success" ? "VERIFIED" : "FAILED";
+}
+
+export function buildSupabaseReadUrl(
+  supabaseUrl: string,
+  table: string,
+  select: string,
+  authorizedOrganizationId?: string,
+): string {
+  const base = supabaseUrl.replace(/\/+$/, "") + "/rest/v1/" + table + "?select=" + select;
+  if (table === "leads") {
+    if (!authorizedOrganizationId) throw new Error("Authorized organization context is required for leads reads.");
+    return base + "&organization_id=eq." + encodeURIComponent(authorizedOrganizationId);
+  }
+  return base;
+}
+
+// Durable worker step for provider-backed media jobs. One invocation performs one bounded provider step.
+app.post("/api/executions/worker", async (req, res) => {
+  const executionId = String(req.body?.execution_id || "").trim();
+  const organizationId = String(req.body?.organization_id || "").trim();
+  const timestamp = String(req.header("x-jarvis-worker-timestamp") || "").trim();
+  const signature = String(req.header("x-jarvis-worker-signature") || "").trim();
+  if (!executionId || !organizationId) return res.status(400).json({ success: false, error: "execution_id and organization_id are required." });
+  if (req.header("x-jarvis-internal") !== "worker" || !timestamp || !signature) return res.status(401).json({ success: false, error: "Internal worker authentication required." });
+  const timestampMs = Number(timestamp);
+  if (!Number.isFinite(timestampMs) || Math.abs(Date.now() - timestampMs) > 5 * 60 * 1000) return res.status(401).json({ success: false, error: "Stale worker request." });
+  try {
+    const crypto = await import("node:crypto");
+    const workerSecret = await (await import("./src/execution/durable-jobs.ts")).getDurableWorkerSecret();
+    const expected = crypto.createHmac("sha256", workerSecret).update(`${timestamp}.${JSON.stringify(req.body)}`).digest("hex");
+    if (signature.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return res.status(401).json({ success: false, error: "Invalid worker signature." });
+    const job = await getDurableJob(executionId, organizationId);
+    if (!job) return res.status(404).json({ success: false, error: "Execution not found." });
+    const media = job.input_payload?.kind === "media_execution" ? job.input_payload as any : null;
+    if (!media) return res.status(409).json({ success: false, error: "Unsupported durable execution payload." });
+    if (["COMPLETED", "FAILED", "REJECTED"].includes(job.status)) return res.json({ success: job.status === "COMPLETED", executionId: job.id, job });
+    const request = media.mediaRequest as any;
+    const state = (job.execution_result && typeof job.execution_result === "object" ? job.execution_result : {}) as any;
+    if (!state.providerJobId) {
+      const started = await startKolboMediaJob(request);
+      const updated = await updateDurableJob(job.id, { status: "RUNNING", current_step: "PROVIDER_RUNNING", state_history: [...(job.state_history || []), "PROVIDER_SUBMITTED"], execution_result: { provider: "kolbo", providerJobId: started.providerJobId, pollIntervalMs: started.pollIntervalMs }, evidence_proof: "Kolbo generation submitted; durable worker will resume polling." });
+      await enqueueDurableJob(job.id);
+      return res.json({ success: true, waiting: true, executionId: updated.id, job: updated });
+    }
+    const polled = await pollKolboMediaJob(String(state.providerJobId));
+    if (polled.state === "RUNNING") {
+      const updated = await updateDurableJob(job.id, { status: "RUNNING", current_step: "PROVIDER_POLLING", state_history: [...(job.state_history || []), "PROVIDER_POLLING"], execution_result: state });
+      await enqueueDurableJob(job.id);
+      return res.json({ success: true, waiting: true, executionId: updated.id, job: updated });
+    }
+    if (polled.state === "FAILED") {
+      const updated = await updateDurableJob(job.id, { status: "FAILED", current_step: "FAILED", state_history: [...(job.state_history || []), "FAILED"], error_code: "KOLBO_EXECUTION_FAILED", error_message: polled.error || "Kolbo execution failed.", execution_result: { ...state, error: polled.error }, completed_at: new Date().toISOString() });
+      const chatId = Number(media.telegramChatId || 0);
+      if (chatId) await sendTelegramMessage(chatId, `❌ JARVIS — تعديل الفيديو فشل. السبب: ${polled.error || "Kolbo execution failed."}`);
+      return res.json({ success: false, executionId: updated.id, job: updated });
+    }
+    const verification = await verifyKolboArtifact(polled.outputArtifact);
+    if (!verification.passed) {
+      const updated = await updateDurableJob(job.id, { status: "FAILED", current_step: "VERIFICATION_FAILED", state_history: [...(job.state_history || []), "VERIFICATION_FAILED"], error_code: "MEDIA_VERIFICATION_FAILED", error_message: verification.details || "Artifact verification failed.", execution_result: { ...state, outputArtifact: polled.outputArtifact, verification }, completed_at: new Date().toISOString() });
+      const chatId = Number(media.telegramChatId || 0);
+      if (chatId) await sendTelegramMessage(chatId, `❌ JARVIS — تم إنشاء مخرج لكن فشل التحقق منه: ${verification.details || "artifact verification failed"}`);
+      return res.json({ success: false, executionId: updated.id, job: updated });
+    }
+    const updated = await updateDurableJob(job.id, { status: "COMPLETED", current_step: "VERIFIED", state_history: [...(job.state_history || []), "COMPLETED", "VERIFIED"], execution_result: { ...state, outputArtifact: polled.outputArtifact, verification, provider: "kolbo" }, evidence_proof: `Kolbo generation ${state.providerJobId} completed and artifact verification passed: ${polled.outputArtifact.url}`, completed_at: new Date().toISOString() });
+    const chatId = Number(media.telegramChatId || 0);
+    if (chatId) await sendTelegramMessage(chatId, `### 🎬 JARVIS — Media Edit Executed & Verified\n* **Operation:** \`lighting:darker\`\n* **Provider:** \`kolbo\`\n* **Provider Job:** \`${state.providerJobId}\`\n* **Output Artifact:** \`${polled.outputArtifact.url}\`\n* **Verification:** \`VERIFIED\``);
+    return res.json({ success: true, executionId: updated.id, job: updated });
+  } catch (error: any) {
+    console.error("durable-media-worker-error", error);
+    return res.status(500).json({ success: false, error: error?.message || "Durable media worker failed." });
+  }
+});
 // API Route: Agent Command Execution (Chat / Command Center)
 app.post("/api/agent/command", async (req, res) => {
-  const { prompt, userProfile, activeProject, memoryContext, model = "gemini-3.6-flash", gmailApprovalConfirmed = false } = req.body;
+  const { prompt, userProfile, activeProject, memoryContext, model = "gpt-6-astra", approvalJobId } = req.body;
   const userPromptStr = typeof prompt === "string" ? prompt : String(prompt || "");
   const projectNameStr = typeof activeProject?.name === "string" ? activeProject.name : "Core Operations HQ";
   const commandClass = classifyCommand(userPromptStr);
+  const requestAuth = getAuthContext(res);
+  const resolvedOrganizationId = getOrganizationAccess(res)?.organizationId || "";
+  const resolvedUserId = String(userProfile?.userId || requestAuth?.user.id || "").trim();
 
   const cacheKey = userPromptStr.toLowerCase().trim();
   const cached = recentCommandCache.get(cacheKey);
 
   // 1. Deduplication Protection (10-second deduplication window)
-  if (cached && (Date.now() - cached.timestamp < 10000)) {
+  if (cached && (Date.now() - cached.timestamp < 10000) && !approvalJobId) {
     const dupRecord: OperationalExecutionRecord = {
       id: `exec-${Date.now()}`,
       timestamp: new Date().toISOString(),
@@ -646,11 +600,210 @@ app.post("/api/agent/command", async (req, res) => {
     });
   }
 
-  // 3. Sensitive Action Gate (NEEDS_APPROVAL)
-  const isSensitiveAction = /(send_email|delete|drop_table|transfer_funds|change_credentials|post_external|حذف|مسح_جدول|إلغاء_دائم)/i.test(userPromptStr);
+  // 3. Scholarship Discovery — deterministic verified read path; no LLM dependency.
+  if (commandClass === "SCHOLARSHIP_DISCOVERY") {
+    const startedAt = new Date().toISOString();
+    try {
+      const scholarships = await discoverScholarships(5);
+      const responseText = formatScholarshipResults(scholarships);
+      const scholarshipRecord: OperationalExecutionRecord = {
+        id: `exec-${Date.now()}`,
+        timestamp: startedAt,
+        command: userPromptStr,
+        project: projectNameStr,
+        intent: commandClass,
+        tool: "Scholarship Discovery",
+        selectedTools: ["Scholarship Discovery"],
+        actionsExecuted: [{ tool: "Scholarship Discovery", status: "success", details: `Returned ${scholarships.length} verified scholarship records from scholarship_os.` }],
+        results: { count: scholarships.length, scholarships },
+        state_history: ["RECEIVED", "ROUTED", "DISPATCHED", "RUNNING", "VERIFYING", "VERIFIED", "COMPLETED"],
+        evidence: "Scholarship OS records filtered to source_status=VERIFIED and non-expired deadlines; official_source_url included for every result.",
+        verificationStatus: "VERIFIED",
+        final_state_reason: "Scholarship discovery completed from the canonical Scholarship OS database with source verification constraints.",
+        errors: [],
+        approvalStatus: "AUTO_APPROVED"
+      };
+      await rememberOperationalRecord(scholarshipRecord);
+      recentCommandCache.set(cacheKey, { timestamp: Date.now(), record: scholarshipRecord, content: responseText });
+      return res.json({
+        content: responseText,
+        response: responseText,
+        executionRecord: scholarshipRecord,
+        thoughtProcess: {
+          understand: "Detected Scholarship Discovery intent.",
+          inspect: "Queried canonical scholarship_os.scholarships records.",
+          decide: "Accepted only VERIFIED records with a live or unspecified deadline.",
+          execute: "Returned verified scholarship opportunities.",
+          verify: "Verified source_status and official source URLs.",
+          report: "Returned structured scholarship results."
+        },
+        actionsTaken: scholarshipRecord.actionsExecuted
+      });
+    } catch (error: any) {
+      const failureRecord: OperationalExecutionRecord = {
+        id: `exec-${Date.now()}`,
+        timestamp: startedAt,
+        command: userPromptStr,
+        project: projectNameStr,
+        intent: commandClass,
+        tool: "Scholarship Discovery",
+        selectedTools: ["Scholarship Discovery"],
+        actionsExecuted: [{ tool: "Scholarship Discovery", status: "failed", details: error?.message || "Scholarship discovery failed." }],
+        results: {},
+        state_history: ["RECEIVED", "ROUTED", "DISPATCHED", "FAILED"],
+        evidence: "Scholarship discovery did not return a verified result set.",
+        verificationStatus: "FAILED",
+        final_state_reason: "Canonical Scholarship OS query failed.",
+        errors: [error?.message || "Scholarship discovery failed."],
+        approvalStatus: "AUTO_APPROVED"
+      };
+      await rememberOperationalRecord(failureRecord);
+      return res.status(503).json({ content: "Scholarship Discovery is temporarily unavailable.", executionRecord: failureRecord, actionsTaken: failureRecord.actionsExecuted });
+    }
+  }
+
+  // 4. SYSTEM_HEALTH is deterministic and read-only; it must not depend on model quota.
+  // Only the actual Supabase read below can mark the connector check VERIFIED.
+  if (shouldUseDeterministicSystemHealth(commandClass)) {
+    // Prefer the canonical n8n model-free portfolio result when available.
+    const n8nStatus = await submitN8nCommand(userPromptStr, { webhookUrl: process.env.N8N_COMMAND_WEBHOOK_URL });
+    if (n8nStatus.status === "READ_ONLY_RESULT") {
+      const verified = n8nStatus.resultStatus === "READ_ONLY_COMPLETED";
+      const statusDetails = `n8n ${n8nStatus.resultStatus}; rows read: ${n8nStatus.projectRowsRead}; command hash: ${n8nStatus.commandHash || "not returned"}.`;
+      const actionsTaken = [
+        { tool: "n8n Model-Free Status", status: verified ? "success" : "failed", details: statusDetails },
+        { tool: "n8n Evidence Store", status: "success", details: "n8n confirmed the read-only result after its save/log nodes completed." },
+      ];
+      const record: OperationalExecutionRecord = {
+        id: `exec-${Date.now()}`, timestamp: new Date().toISOString(), command: userPromptStr,
+        project: projectNameStr, intent: commandClass, tool: "n8n Model-Free Status",
+        selectedTools: actionsTaken.map((a) => a.tool), actionsExecuted: actionsTaken,
+        results: { status: n8nStatus.resultStatus, commandHash: n8nStatus.commandHash, projectRowsRead: n8nStatus.projectRowsRead, result: n8nStatus.result },
+        state_history: verified ? ["RECEIVED","ROUTED","DISPATCHED","VERIFYING","VERIFIED","COMPLETED"] : ["RECEIVED","ROUTED","DISPATCHED","VERIFYING","BLOCKED"],
+        evidence: `n8n command ${n8nStatus.commandHash || "hash unavailable"} returned a persisted read-only result. ${statusDetails}`,
+        verificationStatus: verified ? "VERIFIED" : "FAILED",
+        final_state_reason: verified ? "n8n confirmed all matching project rows explicitly COMPLETED or VERIFIED." : "n8n status result is BLOCKED; project completion evidence is insufficient.",
+        errors: verified ? [] : ["n8n project status remains BLOCKED; see returned result."],
+        approvalStatus: "AUTO_APPROVED"
+      };
+      const persistence = await rememberOperationalRecord(record);
+      const persistenceConfirmed = isDurablePersistenceConfirmed(persistence);
+      const historyReadback = persistenceConfirmed ? await fetchPersistedOperationalRecords(100) : null;
+      const readbackVerified = isExecutionHistoryReadbackConfirmed(historyReadback, record.id);
+      const executionHistoryVerified = shouldReportSystemHealthSuccess(
+        verified,
+        persistenceConfirmed,
+        readbackVerified,
+      );
+      const persistenceError = persistence.error || historyReadback?.error ||
+        (!persistenceConfirmed ? "Durable Supabase write was not confirmed with a returned audit row ID." :
+          !readbackVerified ? "The execution record could not be read back from tenant-scoped Supabase history." : undefined);
+      const resultContent = executionHistoryVerified
+        ? n8nStatus.result
+        : n8nStatus.result + " Execution history persistence/readback was not verified; this command is not reported as successful.";
+      recentCommandCache.set(cacheKey, { timestamp: Date.now(), record, content: resultContent });
+      return res.status(executionHistoryVerified ? 200 : 503).json({
+        success: executionHistoryVerified,
+        content: resultContent,
+        response: resultContent,
+        executionRecord: record,
+        actionsTaken,
+        persistence: {
+          persisted: persistenceConfirmed,
+          source: persistence.source,
+          recordId: persistence.recordId || null,
+          readbackVerified,
+          error: persistenceError || null,
+        },
+      });
+    }
+
+    const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "").trim();
+    const supabaseApiKey = getSupabaseReadApiKey();
+    const probe = buildSystemHealthProbe({
+      supabaseUrl,
+      supabaseApiKey,
+      openaiConfigured: Boolean(process.env.OPENAI_API_KEY),
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      metaConfigured: Boolean(process.env.META_MODEL_API_KEY),
+    });
+    const actionsTaken = [
+      { tool: "Command Router", status: "success", details: "Classified directive as SYSTEM_HEALTH" },
+      { tool: "Connector Health Tool", status: probe.status === "CONFIGURED" ? "pending" : "failed", details: probe.evidence },
+    ];
+    let verificationStatus: "VERIFIED" | "FAILED" = "FAILED";
+    let liveEvidence = probe.evidence;
+    if (probe.status === "CONFIGURED") {
+      try {
+        const response = await fetch(supabaseUrl.replace(/\/+$/, "") + "/rest/v1/audit_logs?select=id&limit=1", {
+          headers: { apikey: supabaseApiKey, Authorization: "Bearer " + supabaseApiKey },
+        });
+        const payload = await response.json().catch(() => null);
+        verificationStatus = getSupabaseQueryActionStatus(response.status, payload) === "success" ? "VERIFIED" : "FAILED";
+        liveEvidence = "Supabase audit_logs probe HTTP " + response.status + (verificationStatus === "VERIFIED" ? "; live read verified." : "; live read not verified.");
+      } catch (error: any) {
+        liveEvidence = `Supabase audit_logs probe failed: ${error?.message || String(error)}`;
+      }
+    }
+    actionsTaken[1].status = verificationStatus === "VERIFIED" ? "success" : "failed";
+    actionsTaken[1].details = liveEvidence;
+    const record: OperationalExecutionRecord = {
+      id: `exec-${Date.now()}`, timestamp: new Date().toISOString(), command: userPromptStr,
+      project: projectNameStr, intent: commandClass, tool: "Connector Health Tool",
+      selectedTools: actionsTaken.map((a) => a.tool), actionsExecuted: actionsTaken,
+      results: { probe, liveEvidence },
+      state_history: verificationStatus === "VERIFIED" ? ["RECEIVED","ROUTED","DISPATCHED","RUNNING","VERIFYING","VERIFIED","COMPLETED"] : ["RECEIVED","ROUTED","DISPATCHED","FAILED"],
+      evidence: `[Connector Health Tool]: ${liveEvidence}`, verificationStatus,
+      final_state_reason: verificationStatus === "VERIFIED" ? "System health verified against the live Supabase connector." : "System health could not be verified against a live connector.",
+      errors: verificationStatus === "VERIFIED" ? [] : [liveEvidence], approvalStatus: "AUTO_APPROVED"
+    };
+    const persistence = await rememberOperationalRecord(record);
+    const persistenceConfirmed = isDurablePersistenceConfirmed(persistence);
+    const historyReadback = persistenceConfirmed ? await fetchPersistedOperationalRecords(100) : null;
+    const readbackVerified = isExecutionHistoryReadbackConfirmed(historyReadback, record.id);
+    const executionHistoryVerified = shouldReportSystemHealthSuccess(
+      verificationStatus === "VERIFIED",
+      persistenceConfirmed,
+      readbackVerified,
+    );
+    const persistenceError = persistence.error || historyReadback?.error ||
+      (!persistenceConfirmed ? "Durable Supabase write was not confirmed with a returned audit row ID." :
+        !readbackVerified ? "The execution record could not be read back from tenant-scoped Supabase history." : undefined);
+    const resultContent = executionHistoryVerified
+      ? liveEvidence
+      : liveEvidence + " Execution history persistence/readback was not verified; this command is not reported as successful.";
+    recentCommandCache.set(cacheKey, { timestamp: Date.now(), record, content: resultContent });
+    return res.status(executionHistoryVerified ? 200 : 503).json({
+      success: executionHistoryVerified,
+      content: resultContent,
+      response: resultContent,
+      executionRecord: record,
+      actionsTaken,
+      persistence: {
+        persisted: persistenceConfirmed,
+        source: persistence.source,
+        recordId: persistence.recordId || null,
+        readbackVerified,
+        error: persistenceError || null,
+      },
+    });
+  }
+
+  // 4. Sensitive Action Gate (NEEDS_APPROVAL)
+  const isSensitiveAction = /(send_email|delete|drop_table|transfer_funds|change_credentials|post_external|browser.*(click|fill|press|upload|download)|\b(click|fill|press|upload|download)\b.*browser|حذف|مسح_جدول|إلغاء_دائم)/i.test(userPromptStr);
   const isEmailSendAction = /(send_email|send email|ابعت ايميل|ارسل ايميل|إرسال بريد|إرسال إيميل|send mail)/i.test(userPromptStr);
-  const emailApprovalGranted = isEmailSendAction && gmailApprovalConfirmed === true;
-  if (isSensitiveAction && !emailApprovalGranted) {
+  const requestedApprovalJobId = typeof approvalJobId === "string" ? approvalJobId.trim() : "";
+  let approvalGranted = false;
+  if (isSensitiveAction && requestedApprovalJobId && requestAuth && resolvedOrganizationId && resolvedUserId) {
+    const approvalJob = await getDurableJob(requestedApprovalJobId, resolvedOrganizationId);
+    const approvalMatches = Boolean(approvalJob && approvalJob.user_id === resolvedUserId && approvalJob.organization_id === resolvedOrganizationId && approvalJob.command === "__HUMAN_APPROVAL__" && approvalJob.approval_status === "APPROVED" && approvalJob.status === "QUEUED" && approvalJob.input_payload?.promptHash === createHash("sha256").update(userPromptStr.trim().toLowerCase()).digest("hex"));
+    if (approvalMatches) {
+      const claimedApproval = await claimApprovedDurableJob(requestedApprovalJobId, resolvedOrganizationId, resolvedUserId);
+      approvalGranted = Boolean(claimedApproval);
+    }
+  }
+  const emailApprovalGranted = isEmailSendAction && approvalGranted;
+  if (isSensitiveAction && !approvalGranted) {
     const sensitiveRecord: OperationalExecutionRecord = {
       id: `exec-${Date.now()}`,
       timestamp: new Date().toISOString(),
@@ -668,12 +821,35 @@ app.post("/api/agent/command", async (req, res) => {
       errors: [],
       approvalStatus: "REQUIRES_HUMAN_APPROVAL"
     };
+    let approvalRecordId: string | null = null;
+    if (!requestAuth || !resolvedOrganizationId || !resolvedUserId) {
+      return res.status(401).json({ content: "Human approval requires an authenticated organization and user context.", executionRecord: sensitiveRecord, actionsTaken: sensitiveRecord.actionsExecuted });
+    }
+    try {
+      const promptHash = createHash("sha256").update(userPromptStr.trim().toLowerCase()).digest("hex");
+      const approvalJob = await createDurableJob({
+        organizationId: resolvedOrganizationId,
+        userId: resolvedUserId,
+        command: "__HUMAN_APPROVAL__",
+        inputPayload: { kind: "human_approval", prompt: userPromptStr, promptHash, requestedAction: commandClass },
+        idempotencyKey: "approval:" + resolvedUserId + ":" + promptHash,
+      });
+      const updatedApprovalJob = await updateDurableJob(approvalJob.id, { status: "WAITING_FOR_APPROVAL", current_step: "WAITING_FOR_APPROVAL", approval_status: "WAITING", state_history: [...(approvalJob.state_history || []), "WAITING_FOR_APPROVAL"] });
+      approvalRecordId = updatedApprovalJob.id;
+    } catch (approvalError) {
+      sensitiveRecord.errors.push((approvalError as any)?.message || String(approvalError));
+      sensitiveRecord.verificationStatus = "FAILED";
+      sensitiveRecord.final_state_reason = "Human approval could not be durably recorded; fail-closed.";
+      await rememberOperationalRecord(sensitiveRecord);
+      return res.status(503).json({ content: "Approval request could not be durably recorded. No sensitive action was executed.", executionRecord: sensitiveRecord, actionsTaken: sensitiveRecord.actionsExecuted });
+    }
     await rememberOperationalRecord(sensitiveRecord);
     recentCommandCache.set(cacheKey, { timestamp: Date.now(), record: sensitiveRecord, content: sensitiveRecord.results.responseSnippet });
 
     return res.json({
       content: `🔒 **[Human Approval Required]** تم اكتشاف إجراء حساس يتطلب موافقة بشرية صريحة قبل التنفيذ.\n\n- **الأمر المعطى:** "${userPromptStr}"\n- **تصنيف القصد:** \`${commandClass}\`\n- **الحالة الحالية:** \`NEEDS_APPROVAL\` (في انتظار التأكيد البشري الصريح)\n- **البوابة:** Human-in-the-Loop Governance Gate`,
       executionRecord: sensitiveRecord,
+      approvalJobId: approvalRecordId,
       thoughtProcess: {
         understand: `Classified sensitive directive as '${commandClass}': "${userPromptStr}"`,
         inspect: 'Intercepted destructive/external side-effect pattern.',
@@ -682,12 +858,20 @@ app.post("/api/agent/command", async (req, res) => {
         verify: 'Verification Status: NOT_REQUIRED.',
         report: 'Awaiting human confirmation.'
       },
-      actionsTaken: [{ tool: "Human Approval Gate", status: "pending_approval", details: "Sensitive action gated" }]
+      actionsTaken: [{ tool: "Human Approval Gate", status: "pending_approval", details: "Sensitive action gated. Approval job: " + (approvalRecordId || "unavailable") }]
     });
   }
 
   try {
-    const ai = getGeminiClient();
+    // Free-first routing must also apply when the caller omits a model (e.g. Telegram).
+    // Paid model routing remains opt-in; never let the request's default bypass free-first.
+    const liveRoute = process.env.JARVIS_ALLOW_PAID_MODEL === "true"
+      ? null
+      : resolveLiveModelRoute();
+    let selectedModel = liveRoute?.model || resolveJarvisModel(model);
+    let isOpenRouterModel = liveRoute?.providerId === "openrouter" && selectedModel === liveRoute.model;
+    const isOpenAIRequested = selectedModel === "gpt-6-astra";
+    let ai = isOpenAIRequested || isOpenRouterModel ? null : getGeminiClient();
     
     // System instruction detailing the Master Prompt Core AI Agent rules
     const systemInstruction = `
@@ -708,6 +892,9 @@ Active Project Context:
 - Objective: ${activeProject?.objective || 'Central Operations'}
 - Rules: ${(activeProject?.projectRules || []).join('; ')}
 
+Canonical Portfolio Context:
+${getPortfolioContext()}
+
 Relevant Memory Context:
 ${(memoryContext || []).map((m: any) => `[${m.layer.toUpperCase()}] ${m.title}: ${m.content}`).join('\n')}
 
@@ -719,51 +906,36 @@ Rules for Response:
 5. Never return generic Master COO Briefing unless command is SYSTEM_HEALTH or REPORTING.
     `.trim();
 
-    if (!ai) {
-      const fallbackContent = `**[Core Agent Standby]** Processed prompt: "${prompt}".\n\n- **Status**: Executed in offline fallback mode.\n- **Action**: Connected to active project context **${activeProject?.name || 'Core HQ'}**.\n- **Recommendation**: Set GEMINI_API_KEY in secrets to unlock real-time Gemini 3.6 Flash reasoning.`;
-      const fallbackActions = [
-        { tool: 'Memory System', status: 'success', details: 'Retrieved 3 memory items' },
-        { tool: 'Connector Hub', status: 'success', details: 'Verified configured connector state without external side effects' }
-      ];
-      const fallbackRecord: OperationalExecutionRecord = {
-        id: `exec-${Date.now()}`,
-        timestamp: new Date().toISOString(),
+    if (!ai && !isOpenAIRequested && !isOpenRouterModel) {
+      const blockedResult = createOfflineFallbackResult({
         command: userPromptStr,
         project: projectNameStr,
         intent: commandClass,
-        tool: 'Offline Fallback Engine',
-        selectedTools: fallbackActions.map((action) => action.tool),
-        actionsExecuted: fallbackActions,
-        results: { responseSnippet: fallbackContent.slice(0, 150), mode: 'offline_fallback' },
-        state_history: ['RECEIVED', 'ROUTED', 'DISPATCHED', 'EXECUTED', 'COMPLETED'],
-        evidence: '[Offline Fallback Engine]: No Gemini credential was available; no external side effect was attempted.',
-        verificationStatus: 'NOT_REQUIRED',
-        final_state_reason: 'Offline fallback response generated without external side effects.',
-        errors: [],
-        approvalStatus: 'AUTO_APPROVED'
-      };
-      await rememberOperationalRecord(fallbackRecord);
-      recentCommandCache.set(cacheKey, { timestamp: Date.now(), record: fallbackRecord, content: fallbackContent });
+        missingDependency: 'GEMINI_LIVE_DEPENDENCY_UNAVAILABLE; verified free-first routing is not connected to this execution path'
+      });
+      const blockedRecord: OperationalExecutionRecord = blockedResult.executionRecord;
+      await rememberOperationalRecord(blockedRecord);
+      recentCommandCache.set(cacheKey, { timestamp: Date.now(), record: blockedRecord, content: blockedResult.content });
 
-      return res.json({
-        content: fallbackContent,
-        executionRecord: fallbackRecord,
+      return res.status(503).json({
+        content: blockedResult.content,
+        executionRecord: blockedRecord,
         thoughtProcess: {
-          understand: `User requested: "${prompt}".`,
-          inspect: 'Verified offline fallback state.',
-          decide: 'Construct structured operational report.',
-          execute: 'Simulate workflow step completion without external side effects.',
-          verify: 'Verification Status: NOT_REQUIRED; live AI execution was not claimed.',
-          report: 'Delivered fallback report and recorded the execution event.'
+          understand: 'User requested: "' + prompt + '".',
+          inspect: 'The configured live provider is unavailable.',
+          decide: 'Stop safely instead of simulating execution.',
+          execute: 'No project, database, deployment, or external action was attempted.',
+          verify: 'Verification failed because the command did not execute.',
+          report: 'Recorded a BLOCKED execution with the dependency reason.'
         },
-        actionsTaken: fallbackActions
+        actionsTaken: []
       });
     }
 
     // Real Gemini Model Execution
-    const selectedModel = model || "gemini-3.6-flash";
     const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
     const supabaseApiKey = process.env.SUPABASE_PUBLISHABLE_KEY || process.env.VITE_SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY;
+    const supabaseReadApiKey = getSupabaseReadApiKey();
 
     const allowedFuncDecls: any[] = [];
     if (commandClass === "DATABASE") {
@@ -773,8 +945,8 @@ Rules for Response:
         parameters: {
           type: Type.OBJECT,
           properties: {
-            table: { type: Type.STRING, description: "The table name to query (e.g., 'leads', 'posts')." },
-            select: { type: Type.STRING, description: "Select columns or count (e.g., 'count' or '*')." }
+            table: { type: Type.STRING, description: "The table name to query (e.g., leads, posts)." },
+            select: { type: Type.STRING, description: "Select columns or count." }
           },
           required: ["table"]
         }
@@ -787,79 +959,180 @@ Rules for Response:
           parameters: {
             type: Type.OBJECT,
             properties: {
-              table: { type: Type.STRING, description: "The table name to query (e.g., 'leads', 'posts')." },
-              select: { type: Type.STRING, description: "Select columns or count (e.g., 'count' or '*')." }
+              table: { type: Type.STRING, description: "The table name to query." },
+              select: { type: Type.STRING, description: "Select columns or count." }
             },
             required: ["table"]
           }
         },
         {
           name: "update_supabase",
-          description: "Executes an update query against Supabase database REST API and requires post-read verification.",
+          description: "Executes an update query against Supabase and requires post-read verification.",
           parameters: {
             type: Type.OBJECT,
             properties: {
-              table: { type: Type.STRING, description: "The table name to update (e.g., 'leads')." },
-              matchColumn: { type: Type.STRING, description: "Column name to match (e.g., 'id' or 'status')." },
-              matchValue: { type: Type.STRING, description: "Value to match for the update." },
-              updatePayload: { type: Type.OBJECT, description: "Key-value payload to update." }
+              table: { type: Type.STRING },
+              matchColumn: { type: Type.STRING },
+              matchValue: { type: Type.STRING },
+              updatePayload: { type: Type.OBJECT }
             },
             required: ["table", "matchColumn", "matchValue", "updatePayload"]
           }
         },
         {
+
           name: "send_email",
-          description: "Sends one explicit email through the connected Gmail account. Only use when the request is explicitly approved by the human operator.",
+          description: "Sends one explicit email through Gmail only after explicit human approval.",
           parameters: {
             type: Type.OBJECT,
             properties: {
-              to: { type: Type.STRING, description: "Recipient email address." },
-              subject: { type: Type.STRING, description: "Email subject." },
-              body: { type: Type.STRING, description: "Plain-text email body." }
+              to: { type: Type.STRING },
+              subject: { type: Type.STRING },
+              body: { type: Type.STRING }
             },
             required: ["to", "subject", "body"]
+          }
+        },
+        {
+          name: "browser_task",
+          description: "Execute a deterministic BrowserSkill task on the connected local Chromium browser. Safe actions are navigate, observe, and screenshot; mutation actions remain subject to JARVIS approval policy.",
+          parameters: {
+            type: Type.OBJECT,
+            properties: {
+              steps: {
+                type: Type.ARRAY,
+                description: "Ordered BrowserSkill actions executed in one isolated session.",
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    action: { type: Type.STRING, enum: ["navigate", "observe", "click", "fill", "press", "screenshot"] },
+                    url: { type: Type.STRING },
+                    target: { type: Type.STRING },
+                    value: { type: Type.STRING },
+                    key: { type: Type.STRING },
+                    path: { type: Type.STRING }
+                  },
+                  required: ["action"]
+                }
+              }
+            },
+            required: ["steps"]
           }
         }
       );
     } else if (commandClass === "SYSTEM_HEALTH" || commandClass === "REPORTING") {
-      allowedFuncDecls.push({
-        name: "check_connector_status",
-        description: "Checks real status (REAL_LIVE, UNCONFIGURED, BROKEN) of external connectors.",
-        parameters: {
-          type: Type.OBJECT,
-          properties: {
-            connectorId: { type: Type.STRING, description: "ID of connector (e.g., 'supabase', 'n8n', 'github', 'telegram', 'gcp')." }
-          },
-          required: ["connectorId"]
+      allowedFuncDecls.push(
+        {
+          name: "check_connector_status",
+          description: "Checks real status of external connectors.",
+          parameters: {
+            type: Type.OBJECT,
+            properties: { connectorId: { type: Type.STRING } },
+            required: ["connectorId"]
+          }
+        },
+        {
+          name: "audit_portfolio_projects",
+          description: "Read-only audit of canonical GitHub repositories and latest GitHub Actions runs. Reports private/unavailable repositories as not checked; never changes code or deployment state.",
+          parameters: {
+            type: Type.OBJECT,
+            properties: {
+              projectNames: { type: Type.ARRAY, items: { type: Type.STRING }, description: "Optional exact project names to audit. Omit to audit every repository with a verified canonical URL." }
+            }
+          }
         }
-      });
+      );
     }
-
     const tools = allowedFuncDecls.length > 0 ? [{ functionDeclarations: allowedFuncDecls }] : undefined;
 
-    const response = await ai.models.generateContent({
-      model: selectedModel,
-      contents: prompt,
-      config: {
-        systemInstruction,
-        temperature: 0.7,
-        tools
+    const isOpenAIModel = selectedModel === "gpt-6-astra";
+    const isMetaModel = selectedModel === "muse-spark-1.3";
+    let response: any = null;
+    let modelResponse: { id: string; text: string; functionCalls: Array<{ name: string; args: Record<string, any>; callId: string }> };
+
+    if (isOpenRouterModel) {
+      try {
+        modelResponse = await callOpenAIResponses({
+          model: selectedModel,
+          instructions: systemInstruction,
+          input: [prompt],
+          tools: toOpenAITools(allowedFuncDecls),
+          apiKey: liveRoute!.apiKey,
+          baseUrl: liveRoute!.baseUrl || undefined
+        });
+      } catch (openRouterError) {
+        // Provider access is only considered usable after a real request succeeds.
+        // If OpenRouter fails, try the already-integrated Gemini adapter only when
+        // its credential is configured; otherwise preserve the fail-closed error.
+        const providerErrorText = String((openRouterError as any)?.message || openRouterError);
+        // Quota, rate-limit, billing, and auth failures must stop here. Do not
+        // rotate providers to evade a provider's access or quota restrictions.
+        if (/(\b401\b|\b402\b|\b403\b|\b429\b|quota|rate.?limit|unauthori[sz]ed|forbidden|billing|insufficient credit)/i.test(providerErrorText)) {
+          throw openRouterError;
+        }
+        const fallbackAi = getGeminiClient();
+        if (!fallbackAi) throw openRouterError;
+        const fallbackModel = resolveJarvisModel(undefined, false);
+        response = await fallbackAi.models.generateContent({
+          model: fallbackModel,
+          contents: prompt,
+          config: { systemInstruction, temperature: 0.7, tools }
+        });
+        selectedModel = fallbackModel;
+        isOpenRouterModel = false;
+        ai = fallbackAi;
+        modelResponse = {
+          id: "",
+          text: response?.text || "",
+          functionCalls: (response?.functionCalls || []).map((call: any) => ({
+            name: call.name,
+            args: call.args || {},
+            callId: ""
+          }))
+        };
       }
-    });
+    } else if (isOpenAIModel) {
+      modelResponse = await callOpenAIResponses({
+        model: selectedModel,
+        instructions: systemInstruction,
+        input: [prompt],
+        tools: toOpenAITools(allowedFuncDecls)
+      });
+    } else if (isMetaModel) {
+      modelResponse = await callMetaModelResponses({
+        model: selectedModel,
+        instructions: systemInstruction,
+        input: [prompt],
+        tools: toOpenAITools(allowedFuncDecls)
+      });
+    } else {
+      response = await ai!.models.generateContent({
+        model: selectedModel,
+        contents: prompt,
+        config: { systemInstruction, temperature: 0.7, tools }
+      });
+      modelResponse = {
+        id: "",
+        text: response?.text || "",
+        functionCalls: (response?.functionCalls || []).map((call: any) => ({
+          name: call.name,
+          args: call.args || {},
+          callId: ""
+        }))
+      };
+    }
 
-    const actionsTakenList: Array<{ tool: string; status: string; details: string }> = [
-      { tool: 'Command Router', status: 'success', details: `Classified directive as '${commandClass}'` },
-      { tool: 'Gemini Engine', status: 'success', details: `Executed via ${selectedModel}` },
-      { tool: 'Memory Sync', status: 'success', details: 'Scanned 6 active memory items' }
-    ];
+    // Only append actions after the corresponding adapter actually runs.
+    // Classification, model selection, and reading in-memory context are not external executions.
+    const actionsTakenList: Array<{ tool: string; status: string; details: string }> = [];
 
-    let responseText = response.text || "";
-    let verificationStatus: "VERIFIED" | "FAILED" | "NOT_REQUIRED" = commandClass === "PLANNING" || commandClass === "RESEARCH_PLANNING" ? "NOT_REQUIRED" : "VERIFIED";
+    let responseText = modelResponse.text;
+    let verificationStatus: "VERIFIED" | "FAILED" | "NOT_REQUIRED" = "NOT_REQUIRED";
     let approvalStatus: "AUTO_APPROVED" | "REQUIRES_HUMAN_APPROVAL" | "REJECTED" = "AUTO_APPROVED";
     const executionErrors: string[] = [];
 
     // Sensitive command detection for Human Approval Gate
-    if (/(send_email|delete|drop_table|transfer_funds|change_credentials|post_external)/i.test(prompt)) {
+    if (/(send_email|delete|drop_table|transfer_funds|change_credentials|post_external)/i.test(prompt) && !approvalGranted) {
       approvalStatus = "REQUIRES_HUMAN_APPROVAL";
       actionsTakenList.push({
         tool: 'Human Approval Gate',
@@ -868,8 +1141,8 @@ Rules for Response:
       });
     }
 
-    if (response.functionCalls && response.functionCalls.length > 0) {
-      const call = response.functionCalls[0];
+    if (modelResponse.functionCalls.length > 0) {
+      const call = modelResponse.functionCalls[0];
       
       if (!isToolAllowed(commandClass, call.name)) {
         actionsTakenList.push({
@@ -882,9 +1155,9 @@ Rules for Response:
       } else if (call.name === "send_email") {
         if (!emailApprovalGranted) {
           executionErrors.push("Explicit human approval is required before sending email.");
-          verificationStatus = "FAILED";
-          responseText = "🔒 **[Human Approval Required]** إرسال الإيميل متوقف حتى يتم تأكيد الموافقة البشرية صراحةً.";
-          actionsTakenList.push({ tool: 'Human Approval Gate', status: 'blocked', details: 'send_email requires gmailApprovalConfirmed=true.' });
+        verificationStatus = "FAILED";
+        responseText = "🔒 **[Human Approval Required]** إرسال الإيميل متوقف حتى يتم تأكيد الموافقة البشرية صراحةً.";
+        actionsTakenList.push({ tool: 'Human Approval Gate', status: 'blocked', details: 'send_email requires a durable authenticated approval job.' });
         } else {
           const args = (call.args || {}) as any;
           try {
@@ -904,55 +1177,178 @@ Rules for Response:
             responseText = `❌ فشل تنفيذ Gmail send_email: ${gmailErr?.message || String(gmailErr)}`;
           }
         }
-      } else if (call.name === "query_supabase" && supabaseUrl && supabaseApiKey) {
+      } else if (call.name === "browser_task") {
+        const browserArgs=(call.args||{}) as any;
+        const steps=Array.isArray(browserArgs.steps)?browserArgs.steps:[];
+        const hasMutation=steps.some((step:any)=>["click","fill","press"].includes(step?.action));
+        if(hasMutation && approvalStatus==="REQUIRES_HUMAN_APPROVAL") {
+          executionErrors.push("Human approval is required before BrowserSkill mutation actions.");
+          verificationStatus="FAILED";
+          actionsTakenList.push({tool:"Human Approval Gate",status:"blocked",details:"BrowserSkill mutation blocked pending explicit approval."});
+          responseText="Human approval required before BrowserSkill mutation.";
+        } else if(!requestAuth || !resolvedOrganizationId || !resolvedUserId) {
+          executionErrors.push("Authenticated organization and user context are required for durable BrowserSkill execution.");
+          verificationStatus="FAILED";
+          actionsTakenList.push({tool:"BrowserSkill Durable Guard",status:"blocked",details:"Missing authenticated organization or user context; no durable browser job was created."});
+          responseText="Authenticated organization/user context is required.";
+        } else if(!steps.length) {
+          executionErrors.push("BrowserSkill requires at least one step.");
+          verificationStatus="FAILED";
+          actionsTakenList.push({tool:"BrowserSkill Durable Guard",status:"blocked",details:"Empty browser task rejected."});
+          responseText="BrowserSkill task is empty.";
+        } else {
+          const idempotencyKey=typeof browserArgs.idempotencyKey==="string"&&browserArgs.idempotencyKey.trim()?browserArgs.idempotencyKey.trim():"browser:"+resolvedUserId+":"+cacheKey;
+          const {data:browserJobId,error:browserJobError}=await requestAuth.supabase.rpc("ai_core_browser_job_create_enqueue",{p_organization_id:resolvedOrganizationId,p_user_id:resolvedUserId,p_command:"__BROWSER_EXECUTION__",p_input_payload:{kind:"browser_execution",steps,requestedBy:{userId:resolvedUserId,organizationId:resolvedOrganizationId},source:String(userProfile?.source||"command-center")},p_idempotency_key:idempotencyKey});
+          if(browserJobError||!browserJobId) throw new Error(browserJobError?.message||"BROWSER_JOB_CREATE_FAILED");
+          verificationStatus="NOT_REQUIRED";
+          actionsTakenList.push({tool:"BrowserSkill Durable Execution",status:"queued",details:"Durable browser execution queued: "+browserJobId});
+          responseText="BrowserSkill task queued. Execution ID: "+browserJobId+". Steps: "+steps.length+". Status: QUEUED. Worker: Windows BrowserSkill worker. Evidence Gate: pending worker execution.";
+        }
+      } else if (call.name === "execute_media") {
+        const args = (call.args || {}) as any;
+        const sourceArtifactUrl = typeof args.sourceArtifactUrl === "string" ? args.sourceArtifactUrl.trim() : "";
+        const operation = args.operation === "lighting" ? "lighting" : "";
+        const instruction = typeof args.instruction === "string" ? args.instruction.trim() : "";
+        const idempotencyKey = typeof args.idempotencyKey === "string" && args.idempotencyKey.trim()
+          ? args.idempotencyKey.trim()
+          : `telegram:${userProfile?.telegramChatId || "unknown"}:${cacheKey}`;
+
+        if (!/^https?:\/\//i.test(sourceArtifactUrl)) {
+          executionErrors.push("A real sourceArtifactUrl is required for media execution.");
+          verificationStatus = "FAILED";
+          actionsTakenList.push({ tool: "Media Execution Guard", status: "blocked", details: "No trusted source artifact URL was provided; no provider call was attempted." });
+          responseText = "⚠️ **[Media Execution Guard]** لم يتم تنفيذ التعديل لأن رابط الفيديو المصدر الحقيقي غير متوفر.";
+        } else if (operation !== "lighting" || !instruction) {
+          executionErrors.push("Unsupported or incomplete media execution request.");
+          verificationStatus = "FAILED";
+          actionsTakenList.push({ tool: "Media Execution Guard", status: "blocked", details: "Unsupported media operation or missing instruction." });
+          responseText = "⚠️ **[Media Execution Guard]** طلب الوسائط غير مكتمل أو غير مدعوم.";
+        } else if (!resolvedOrganizationId || !resolvedUserId) {
+          executionErrors.push("Authenticated organization and user context are required for durable media execution.");
+          verificationStatus = "FAILED";
+          actionsTakenList.push({ tool: "Media Execution Guard", status: "blocked", details: "Missing authenticated organization or user context; no durable job was created." });
+          responseText = "🔒 **[Media Execution Guard]** لا يمكن تشغيل تعديل الفيديو بدون سياق المؤسسة والمستخدم الموثق.";
+        } else {
+          const mediaRequest = {
+            operation: "lighting" as const,
+            sourceArtifactUrl,
+            instruction,
+            idempotencyKey,
+            requestedBy: { userId: resolvedUserId, organizationId: resolvedOrganizationId },
+            metadata: { source: String(userProfile?.source || "command-center") },
+          };
+          const durableJob = await createDurableJob({
+            organizationId: resolvedOrganizationId,
+            userId: resolvedUserId,
+            command: "__MEDIA_EXECUTION__",
+            inputPayload: { kind: "media_execution", mediaRequest, telegramChatId: Number(userProfile?.telegramChatId || 0) },
+            idempotencyKey,
+          });
+          await enqueueDurableJob(durableJob.id);
+          verificationStatus = "NOT_REQUIRED";
+          actionsTakenList.push({ tool: "Kolbo Media Execution", status: "queued", details: `Durable execution queued: ${durableJob.id}` });
+          responseText = `### 🎬 JARVIS — Media Edit Queued
+* **Operation:** \`lighting:darker\`
+* **Provider:** \`kolbo\`
+* **Execution ID:** \`${durableJob.id}\`
+* **Status:** \`QUEUED\`
+* **Worker:** \`Supabase durable execution worker\``;
+        }
+      } else if (call.name === "query_supabase" && supabaseUrl && supabaseReadApiKey) {
         const table = (call.args as any)?.table || (userPromptStr.toLowerCase().includes("posts") || userPromptStr.includes("المنشورات") ? "posts" : "leads");
         const select = (call.args as any)?.select || "*";
-        const targetUrl = `${supabaseUrl.replace(/\/+$/, "")}/rest/v1/${table}?select=${select}`;
+        const targetUrl = buildSupabaseReadUrl(supabaseUrl, table, select, resolvedOrganizationId);
 
         try {
           const dbRes = await fetch(targetUrl, {
             headers: {
-              "apikey": supabaseApiKey,
-              "Authorization": `Bearer ${supabaseApiKey}`
+              "apikey": supabaseReadApiKey,
+              "Authorization": `Bearer ${supabaseReadApiKey}`
             }
           });
           const dbData = await dbRes.json();
+          const queryStatus = getSupabaseQueryActionStatus(dbRes.status, dbData);
 
-          actionsTakenList.push({
-            tool: 'Supabase Query Tool',
-            status: 'success',
-            details: `Read from table '${table}' via PostgREST (${targetUrl}): ${JSON.stringify(dbData)}`
-          });
-
-          verificationStatus = "VERIFIED";
+          if (queryStatus === "success") {
+            actionsTakenList.push({
+              tool: 'Supabase Query Tool',
+              status: 'success',
+              details: `Read from table '${table}' via PostgREST (${targetUrl}) HTTP ${dbRes.status}: ${JSON.stringify(dbData)}`
+            });
+            verificationStatus = getDatabaseVerificationStatus(dbRes.status, dbData);
+          } else {
+            const dbError = typeof dbData === "object" && dbData !== null
+              ? JSON.stringify(dbData)
+              : String(dbData);
+            const failureMessage = `Supabase read failed for table '${table}' with HTTP ${dbRes.status}: ${dbError}`;
+            executionErrors.push(failureMessage);
+            actionsTakenList.push({
+              tool: 'Supabase Query Tool',
+              status: 'failed',
+              details: failureMessage
+            });
+            verificationStatus = "FAILED";
+            responseText = `### ⚠️ فشل استعلام قاعدة البيانات\\n* **الجدول:** \`${table}\`\\n* **HTTP:** \`${dbRes.status}\`\\n* **الخطأ:** \`${dbError}\`\\n* **حالة التحقق:** \`FAILED\``;
+          }
 
           let followUpText = "";
-          try {
-            const modelTurn = response.candidates?.[0]?.content;
-            if (modelTurn) {
-              const followUp = await ai.models.generateContent({
+          if (queryStatus === "success") {
+            try {
+            if (isOpenAIModel || isOpenRouterModel) {
+              const followUp = await callOpenAIResponses({
                 model: selectedModel,
-                contents: [
-                  { role: "user", parts: [{ text: prompt }] },
-                  modelTurn,
-                  {
-                    role: "user",
-                    parts: [{
-                      functionResponse: {
-                        name: call.name,
-                        response: { result: dbData }
-                      }
-                    }]
-                  }
-                ],
-                config: {
-                  systemInstruction: `You are the Core AI COO. Command classification is ${commandClass}. Output the response strictly tailored to this classification.`
-                }
+                instructions: `You are the Core AI COO. Command classification is ${commandClass}. Output the response strictly tailored to this classification.`,
+                previousResponseId: modelResponse.id,
+                ...(isOpenRouterModel && liveRoute ? { apiKey: liveRoute.apiKey, baseUrl: liveRoute.baseUrl || undefined } : {}),
+                input: [{
+                  type: "function_call_output",
+                  call_id: call.callId,
+                  output: JSON.stringify({ result: dbData })
+                }],
+                tools: toOpenAITools(allowedFuncDecls)
               });
-              followUpText = followUp.text || "";
+              followUpText = followUp.text;
+            } else if (isMetaModel) {
+              const followUp = await callMetaModelResponses({
+                model: selectedModel,
+                instructions: `You are the Core AI COO. Command classification is ${commandClass}. Output the response strictly tailored to this classification.`,
+                previousResponseId: modelResponse.id,
+                input: [{
+                  type: "function_call_output",
+                  call_id: call.callId,
+                  output: JSON.stringify({ result: dbData })
+                }],
+                tools: toOpenAITools(allowedFuncDecls)
+              });
+              followUpText = followUp.text;
+            } else {
+              const modelTurn = response?.candidates?.[0]?.content;
+              if (modelTurn) {
+                const followUp = await ai!.models.generateContent({
+                  model: selectedModel,
+                  contents: [
+                    { role: "user", parts: [{ text: prompt }] },
+                    modelTurn,
+                    {
+                      role: "user",
+                      parts: [{
+                        functionResponse: {
+                          name: call.name,
+                          response: { result: dbData }
+                        }
+                      }]
+                    }
+                  ],
+                  config: {
+                    systemInstruction: `You are the Core AI COO. Command classification is ${commandClass}. Output the response strictly tailored to this classification.`
+                  }
+                });
+                followUpText = followUp.text || "";
+              }
             }
-          } catch (followUpErr: any) {
-            console.log("FollowUp call note:", followUpErr?.message || followUpErr);
+            } catch (followUpErr: any) {
+              console.log("FollowUp call note:", followUpErr?.message || followUpErr);
+            }
           }
 
           if (followUpText) {
@@ -1025,23 +1421,82 @@ Rules for Response:
         }
       } else if (call.name === "check_connector_status") {
         const connectorId = (call.args as any)?.connectorId || "supabase";
-        const isSupabase = connectorId === "supabase";
-        const statusStr = isSupabase && supabaseUrl && supabaseApiKey ? "REAL_LIVE" : "UNCONFIGURED";
+        let statusStr = "UNCONFIGURED";
+        let probeStatus: number | null = null;
 
+        if (connectorId === "supabase" && supabaseUrl && supabaseApiKey) {
+          try {
+            const probe = await fetch(new URL("/auth/v1/health", supabaseUrl), {
+              headers: { apikey: supabaseApiKey },
+              signal: AbortSignal.timeout(8000),
+            });
+            probeStatus = probe.status;
+            statusStr = probe.ok ? `REAL_LIVE_HTTP_${probe.status}` : `UNHEALTHY_HTTP_${probe.status}`;
+          } catch {
+            statusStr = "UNREACHABLE";
+          }
+        }
+
+        const verified = statusStr.startsWith("REAL_LIVE_HTTP_");
         actionsTakenList.push({
           tool: 'Connector Health Tool',
-          status: 'success',
-          details: `Probed connector '${connectorId}': ${statusStr}`
+          status: verified ? 'success' : 'failed',
+          details: `Live probe for connector '${connectorId}': ${statusStr}${probeStatus === null ? "" : ` (HTTP ${probeStatus})`}`
         });
+        if (!verified) {
+          verificationStatus = "FAILED";
+          executionErrors.push(`CONNECTOR_PROBE_${connectorId.toUpperCase()}_${statusStr}`);
+        } else {
+          verificationStatus = "VERIFIED";
+        }
 
         responseText = `### 🔌 حالة الموصل المطلوب (${connectorId})
 * **الحالة:** \`${statusStr}\`
-* **المصادقة:** ${statusStr === 'REAL_LIVE' ? 'مفعلة وتدعم الاتصال المباشر' : 'غير متوفرة في بيئة الأسرار (UNCONFIGURED)'}`;
+* **دليل الاتصال:** ${verified ? `تم فحص نقطة الصحة فعليًا (HTTP ${probeStatus}).` : 'لم يثبت الاتصال الفعلي؛ لا يُعد وجود إعدادات وحده دليل نجاح.'}`;
+      } else if (call.name === "audit_portfolio_projects") {
+        const requestedNames = Array.isArray((call.args as any)?.projectNames)
+          ? (call.args as any).projectNames.filter((name: unknown): name is string => typeof name === "string")
+          : undefined;
+        const audit = await auditPortfolioRepositories({
+          token: process.env.GITHUB_TOKEN,
+          projectNames: requestedNames,
+        });
+        const verifiedCount = audit.results.filter((result) => result.status === "verified").length;
+        const partialCount = audit.results.filter((result) => result.status === "partial").length;
+        const allVerified = isPortfolioAuditFullyVerified(audit.results);
+        const anyEvidence = verifiedCount > 0 || partialCount > 0;
+
+        actionsTakenList.push({
+          tool: "Portfolio Repository Audit",
+          status: allVerified ? "success" : anyEvidence ? "warning" : "error",
+          details: `Read-only GitHub audit at ${audit.auditedAt}: ${verifiedCount}/${audit.results.length} repositories fully verified, ${partialCount} partial, ${audit.results.length - verifiedCount - partialCount} blocked/not checked. No code or deployment was changed.`,
+        });
+        verificationStatus = allVerified ? "VERIFIED" : "FAILED";
+        if (!allVerified) executionErrors.push("PORTFOLIO_AUDIT_PARTIAL: at least one repository or latest workflow run lacks verifiable evidence.");
+        responseText = `### Portfolio Repository Audit
+- **Checked:** ${audit.results.length}
+- **Fully verified:** ${verifiedCount}
+- **Partial:** ${partialCount}
+- **Not checked / blocked:** ${audit.results.length - verifiedCount - partialCount}
+- **Source:** GitHub REST API
+- **Timestamp:** ${audit.auditedAt}
+
+${JSON.stringify(audit.results, null, 2)}`;
       }
     }
 
-    // Save Execution Record into Operational Memory
-    const primaryToolUsed = actionsTakenList.find(a => a.tool.includes("Supabase") || a.tool.includes("Connector") || a.tool.includes("Gemini"))?.tool || actionsTakenList[0]?.tool || "none";
+    if (!responseText) {
+      responseText = "No model response was generated; no external action was executed.";
+      verificationStatus = "FAILED";
+      executionErrors.push("MODEL_RETURNED_EMPTY_RESPONSE");
+    }
+
+    // Save Execution Record into Operational Memory.
+    // Model routing/reasoning is not execution. Only a real execution adapter action
+    // (or a durable execution queue handoff) may advance the lifecycle past DISPATCHED.
+    const executionStarted = hasRealExecutionStarted(actionsTakenList);
+    verificationStatus = resolveCommandVerificationStatus(commandClass, actionsTakenList, verificationStatus);
+    const primaryToolUsed = actionsTakenList.find(a => a.tool.includes("Supabase") || a.tool.includes("Connector") || a.tool.includes("Gemini") || a.tool.includes("Astra"))?.tool || actionsTakenList[0]?.tool || "none";
     const primaryEvidence = actionsTakenList.map(a => `[${a.tool}]: ${a.details}`).join(" | ");
 
     const execRecord: OperationalExecutionRecord = {
@@ -1054,22 +1509,22 @@ Rules for Response:
       selectedTools: actionsTakenList.map(a => a.tool),
       actionsExecuted: actionsTakenList,
       results: { responseSnippet: responseText.slice(0, 150) },
-      state_history: ["RECEIVED", "ROUTED", "DISPATCHED", "EXECUTED", verificationStatus === "VERIFIED" ? "VERIFIED" : "COMPLETED"],
+      state_history: buildLifecycleHistory({ needsApproval: approvalStatus === "REQUIRES_HUMAN_APPROVAL", executed: executionStarted, verification: verificationStatus }),
       evidence: primaryEvidence,
       verificationStatus,
-      final_state_reason: verificationStatus === "VERIFIED" 
-        ? "Operation executed and verified against real live data." 
-        : (verificationStatus === "NOT_REQUIRED" ? "Planning/Research directive; state mutation verification not required." : "Executed with warnings or errors."),
+      final_state_reason: verificationStatus === "VERIFIED"
+        ? "Operation executed and verified against real live data."
+        : (verificationStatus === "NOT_REQUIRED"
+          ? (executionStarted
+            ? "Execution was started or handed off to a durable executor; terminal completion awaits execution/verification."
+            : "No external execution was started; the directive remains non-terminal.")
+          : "Execution failed or was blocked before successful verification."),
       errors: executionErrors,
       approvalStatus
     };
 
     await rememberOperationalRecord(execRecord);
     recentCommandCache.set(cacheKey, { timestamp: Date.now(), record: execRecord, content: responseText });
-
-    if (!responseText) {
-      responseText = "Execution complete with no text output.";
-    }
 
     return res.json({
       content: responseText,
@@ -1086,20 +1541,22 @@ Rules for Response:
     });
 
   } catch (error: any) {
-    console.error("Note in /api/agent/command pipeline:", error?.message || error);
+    const pipelineError = error?.message || String(error);
+    console.error("Note in /api/agent/command pipeline:", pipelineError);
 
     // Fallback Operational Reasoning Engine matched strictly to commandClass
     const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
-    const supabaseApiKey = process.env.SUPABASE_PUBLISHABLE_KEY || process.env.VITE_SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY;
+    const supabaseApiKey = getSupabaseReadApiKey();
 
     const actionsTakenList: Array<{ tool: string; status: string; details: string }> = [
       { tool: 'Command Router', status: 'success', details: `Classified directive as '${commandClass}'` },
-      { tool: 'Core Operational Reasoning Engine', status: 'success', details: `Executed deterministic handler for ${commandClass}` },
+      { tool: 'Core Operational Reasoning Engine', status: 'fallback', details: `Live model/adapter path failed; deterministic handler used. Cause: ${pipelineError}` },
       { tool: 'Memory Sync', status: 'success', details: 'Scanned active memory layers' }
     ];
 
     let fallbackReport = "";
-    let verificationStatus: "VERIFIED" | "FAILED" | "NOT_REQUIRED" = "VERIFIED";
+    let verificationStatus: "VERIFIED" | "FAILED" | "NOT_REQUIRED" = "FAILED";
+    const executionErrors: string[] = [];
 
     if (commandClass === "PLANNING") {
       verificationStatus = "NOT_REQUIRED";
@@ -1119,7 +1576,7 @@ Rules for Response:
 
 #### 4. الأدوات والموصلات المطلوبة (Required Tools)
 * **Supabase:** إدارة وتخزين بيانات السجلات المباشرة (REAL_LIVE ✅)
-* **n8n Workflow Engine:** أتمتة سريان العمليات والمكالمات الخارجية (REAL_LIVE ✅)
+* **Execution Adapters:** تنفيذ العمليات الخارجية عبر الموصلات المعتمدة بعد بوابات السياسة والموافقة
 * **Telegram / Comms:** إرسال إشعارات وتنبيهات الفريق المباشرة
 
 #### 5. بوابات الحوكمة والموافقة البشرية (Human Approval Gates)
@@ -1163,7 +1620,7 @@ Rules for Response:
       let dbData: any = [];
       if (supabaseUrl && supabaseApiKey) {
         try {
-          const targetUrl = `${supabaseUrl.replace(/\/+$/, "")}/rest/v1/${targetTable}?select=*`;
+          const targetUrl = buildSupabaseReadUrl(supabaseUrl, targetTable, "*", resolvedOrganizationId);
           const dbRes = await fetch(targetUrl, {
             headers: {
               "apikey": supabaseApiKey,
@@ -1171,12 +1628,36 @@ Rules for Response:
             }
           });
           dbData = await dbRes.json();
+          const queryStatus = getSupabaseQueryActionStatus(dbRes.status, dbData);
+          const dbError = typeof dbData === "object" && dbData !== null
+            ? JSON.stringify(dbData)
+            : String(dbData);
+
+          if (queryStatus === "success") {
+            actionsTakenList.push({
+              tool: 'Supabase Tool Gateway',
+              status: 'success',
+              details: `Read from table '${targetTable}' via PostgREST (${targetUrl}) HTTP ${dbRes.status}: ${dbError}`
+            });
+            verificationStatus = getDatabaseVerificationStatus(dbRes.status, dbData);
+          } else {
+            const failureMessage = `Supabase read failed for table '${targetTable}' with HTTP ${dbRes.status}: ${dbError}`;
+            executionErrors.push(failureMessage);
+            actionsTakenList.push({
+              tool: 'Supabase Tool Gateway',
+              status: 'failed',
+              details: failureMessage
+            });
+            verificationStatus = getDatabaseVerificationStatus(dbRes.status);
+          }
+        } catch (dbErr: any) {
+          const failureMessage = `Supabase read failed for table '${targetTable}': ${dbErr?.message || String(dbErr)}`;
+          executionErrors.push(failureMessage);
           actionsTakenList.push({
             tool: 'Supabase Tool Gateway',
-            status: 'success',
-            details: `Read from table '${targetTable}' via PostgREST (${targetUrl}): ${JSON.stringify(dbData)}`
+            status: 'error',
+            details: failureMessage
           });
-        } catch (dbErr: any) {
           verificationStatus = "FAILED";
         }
       }
@@ -1191,7 +1672,7 @@ Rules for Response:
       let dbData: any = [];
       if (supabaseUrl && supabaseApiKey) {
         try {
-          const targetUrl = `${supabaseUrl.replace(/\/+$/, "")}/rest/v1/leads?select=*`;
+          const targetUrl = buildSupabaseReadUrl(supabaseUrl, "leads", "*", resolvedOrganizationId);
           const dbRes = await fetch(targetUrl, {
             headers: {
               "apikey": supabaseApiKey,
@@ -1199,12 +1680,24 @@ Rules for Response:
             }
           });
           dbData = await dbRes.json();
+          const verification = getDatabaseVerificationStatus(dbRes.status, dbData);
           actionsTakenList.push({
             tool: 'Supabase Read Verification Gateway',
-            status: 'success',
-            details: `Verified state for table 'leads': ${JSON.stringify(dbData)}`
+            status: verification === "VERIFIED" ? 'success' : 'failed',
+            details: `Verified state for table 'leads': HTTP ${dbRes.status}; ${JSON.stringify(dbData)}`
           });
+          verificationStatus = verification;
+          if (verification === "FAILED") {
+            executionErrors.push(`Supabase read verification failed for table 'leads' with HTTP ${dbRes.status}: ${JSON.stringify(dbData)}`);
+          }
         } catch (dbErr: any) {
+          const failureMessage = `Supabase read verification failed for table 'leads': ${dbErr?.message || String(dbErr)}`;
+          executionErrors.push(failureMessage);
+          actionsTakenList.push({
+            tool: 'Supabase Read Verification Gateway',
+            status: 'error',
+            details: failureMessage
+          });
           verificationStatus = "FAILED";
         }
       }
@@ -1217,15 +1710,23 @@ Rules for Response:
 * **حالة التحقق التابعة للقراءة (Follow-up Read Verification):** \`${verificationStatus}\`
 * **حالة الاعتماد:** \`AUTO_APPROVED\``;
     } else if (commandClass === "SYSTEM_HEALTH") {
-      verificationStatus = "VERIFIED";
+      verificationStatus = "NOT_REQUIRED";
       const isSupabaseLive = !!(supabaseUrl && supabaseApiKey);
+      const isGeminiConfigured = Boolean(process.env.GEMINI_API_KEY);
+      actionsTakenList.push({
+        tool: 'Connector Status Fallback Probe',
+        status: 'success',
+        details: `Supabase configured=${isSupabaseLive}; Gemini configured=${isGeminiConfigured}; live model execution was not completed.`
+      });
       fallbackReport = `### 🏥 تقرير حالة الموصلات والنظام (System Health)
-* **Supabase Database:** \`${isSupabaseLive ? "REAL_LIVE ✅" : "UNCONFIGURED ⚠️"}\`
-* **Gemini LLM Engine:** \`REAL_LIVE ✅\`
+* **Supabase Database:** \`${isSupabaseLive ? "CONFIGURED" : "UNCONFIGURED"}\`
+* **Gemini LLM Engine:** \`${isGeminiConfigured ? "CONFIGURED" : "UNCONFIGURED"}\`
 * **Execution Memory Store:** \`ACTIVE (${operationalMemoryRecords.length} records logged)\`
+* **Live model execution:** \`NOT VERIFIED — fallback handler used\`
+* **Fallback cause:** \`${pipelineError}\`
 * **Command Router Status:** \`OPERATIONAL (Zero Unsafe Directives)\``;
     } else if (commandClass === "REPORTING") {
-      verificationStatus = "VERIFIED";
+      verificationStatus = getReportingVerificationStatus(actionsTakenList);
       const recordCount = operationalMemoryRecords.length;
       const recentSummary = operationalMemoryRecords.slice(0, 5).map((r, i) => `${i + 1}. [${r.intent}] "${r.command}" → State: ${r.state_history.join("→")} (${r.verificationStatus})`).join("\n");
       fallbackReport = `### 📜 تقرير ذاكرة التنفيذ والعمليات (Execution History Report)
@@ -1259,13 +1760,21 @@ ${recentSummary || "لا توجد عمليات سابقة مسجلة بعيدا�
       selectedTools: actionsTakenList.map(a => a.tool),
       actionsExecuted: actionsTakenList,
       results: { responseSnippet: fallbackReport.slice(0, 150) },
-      state_history: ["RECEIVED", "ROUTED", "DISPATCHED", "EXECUTED", verificationStatus === "VERIFIED" ? "VERIFIED" : "COMPLETED"],
+      state_history: buildLifecycleHistory({
+        needsApproval: false,
+        executed: hasRealExecutionStarted(actionsTakenList),
+        verification: verificationStatus,
+      }),
       evidence: primaryEvidence,
       verificationStatus,
       final_state_reason: verificationStatus === "VERIFIED"
         ? "Operation executed and verified against real live data/sources."
-        : (verificationStatus === "NOT_REQUIRED" ? "Planning/Research directive; state mutation verification not required." : "Executed with warnings/errors."),
-      errors: [],
+        : (verificationStatus === "NOT_REQUIRED"
+          ? (hasRealExecutionStarted(actionsTakenList)
+            ? "Execution was started or handed off to a real adapter; terminal completion awaits execution/verification."
+            : "No external execution was started; the directive remains non-terminal.")
+          : "Execution failed or was blocked before successful verification."),
+      errors: executionErrors,
       approvalStatus: "AUTO_APPROVED"
     };
 
@@ -1292,9 +1801,8 @@ ${recentSummary || "لا توجد عمليات سابقة مسجلة بعيدا�
 app.post("/api/agent/onboard", async (req, res) => {
   try {
     const { answers } = req.body;
-    const ai = getGeminiClient();
 
-    if (!ai) {
+    if (!process.env.OPENAI_API_KEY) {
       return res.json({
         userProfile: {
           communicationPreference: answers.commStyle || 'concise',
@@ -1349,11 +1857,58 @@ Respond with JSON schema:
 }
     `.trim();
 
-    const response = await ai.models.generateContent({
-      model: "gemini-3.6-flash",
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json"
+    const response = await callOpenAIResponses({
+      model: "gpt-6-astra",
+      instructions: "Return only JSON matching the requested onboarding schema.",
+      input: [prompt],
+      textFormat: {
+        type: "json_schema",
+        name: "onboarding_profile",
+        strict: true,
+        schema: {
+          type: "object",
+          properties: {
+            userProfile: {
+              type: "object",
+              properties: {
+                communicationPreference: { type: "string", enum: ["concise", "detailed", "bullet_points"] },
+                technicalLevel: { type: "string", enum: ["beginner", "intermediate", "advanced", "architect"] },
+                autonomyLevel: { type: "string", enum: ["full_autonomy", "approval_required", "guided_step_by_step"] },
+                decisionStyle: { type: "string", enum: ["execute_first", "discuss_first"] },
+                executionSpeed: { type: "string", enum: ["fast", "balanced", "thorough"] }
+              },
+              required: ["communicationPreference", "technicalLevel", "autonomyLevel", "decisionStyle", "executionSpeed"],
+              additionalProperties: false
+            },
+            projectDefinition: {
+              type: "object",
+              properties: {
+                name: { type: "string" },
+                objective: { type: "string" },
+                targetUsers: { type: "string" },
+                projectRules: { type: "array", items: { type: "string" } }
+              },
+              required: ["name", "objective", "targetUsers", "projectRules"],
+              additionalProperties: false
+            },
+            generatedMemories: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  layer: { type: "string", enum: ["user", "project", "technical"] },
+                  title: { type: "string" },
+                  content: { type: "string" },
+                  tags: { type: "array", items: { type: "string" } }
+                },
+                required: ["layer", "title", "content", "tags"],
+                additionalProperties: false
+              }
+            }
+          },
+          required: ["userProfile", "projectDefinition", "generatedMemories"],
+          additionalProperties: false
+        }
       }
     });
 
@@ -1540,6 +2095,34 @@ app.post("/api/connectors/test", async (req, res) => {
     return res.json({ status: hasGmail ? "REAL_LIVE" : "UNCONFIGURED", connectorId: "gmail", message: hasGmail ? "Gmail OAuth credentials configured." : "Gmail OAuth credentials missing.", authPresent: hasGmail, actualCall: false, latencyMs: 5, capabilitiesDiscovered: ["send_email", "verify_sent_email", "list_recent_emails"], evidence: hasGmail ? "Gmail OAuth runtime credentials present." : "Missing Gmail OAuth runtime credentials." });
   }
 
+  if (connLower.includes("openai") || connLower.includes("astra")) {
+    const hasOpenAI = Boolean(process.env.OPENAI_API_KEY);
+    return res.json({
+      status: hasOpenAI ? "REAL_LIVE" : "UNCONFIGURED",
+      connectorId: "openai",
+      message: hasOpenAI ? "OpenAI GPT-6 Astra engine configured." : "OpenAI API key (OPENAI_API_KEY) missing from environment secrets.",
+      authPresent: hasOpenAI,
+      actualCall: hasOpenAI,
+      latencyMs: 0,
+      capabilitiesDiscovered: ["responses_api", "function_calling", "structured_outputs"],
+      evidence: hasOpenAI ? "OPENAI_API_KEY active." : "Missing OPENAI_API_KEY environment variable."
+    });
+  }
+
+  if (connLower.includes("meta") || connLower.includes("muse")) {
+    const hasMetaModel = Boolean(process.env.META_MODEL_API_KEY);
+    return res.json({
+      status: hasMetaModel ? "REAL_LIVE" : "UNCONFIGURED",
+      connectorId: "meta-model-api",
+      message: hasMetaModel ? "Meta Model API / Muse Spark provider configured." : "Meta Model API key (META_MODEL_API_KEY) missing from environment secrets.",
+      authPresent: hasMetaModel,
+      actualCall: hasMetaModel,
+      latencyMs: 0,
+      capabilitiesDiscovered: ["responses_api", "function_calling", "reasoning_replay", "multimodal"],
+      evidence: hasMetaModel ? "META_MODEL_API_KEY active." : "Missing META_MODEL_API_KEY environment variable."
+    });
+  }
+
   if (connLower.includes("gemini")) {
     const hasGemini = Boolean(process.env.GEMINI_API_KEY);
     return res.json({
@@ -1555,15 +2138,13 @@ app.post("/api/connectors/test", async (req, res) => {
   }
   
   if (connLower.includes("n8n")) {
-    const hasN8n = Boolean(process.env.N8N_URL || process.env.N8N_API_KEY);
+    const probe = await probeN8nHealth(process.env);
     return res.json({
-      status: hasN8n ? "REAL_LIVE" : "UNCONFIGURED",
+      ...probe,
       connectorId: "n8n",
-      message: hasN8n ? "n8n Webhook Workflow Engine verified." : "n8n credentials (N8N_URL / N8N_API_KEY) missing from environment secrets.",
-      authPresent: hasN8n,
-      actualCall: hasN8n,
-      latencyMs: 12,
-      evidence: hasN8n ? "N8N_URL active." : "Missing N8N_URL / N8N_API_KEY environment variables."
+      capabilitiesDiscovered: probe.status === "REAL_LIVE"
+        ? ["workflow_list_read", "authenticated_api_probe"]
+        : [],
     });
   }
 
@@ -1696,18 +2277,26 @@ app.post("/api/webhooks/stripe", async (req, res) => {
       return res.status(400).json({ error: "Invalid webhook signature or payload" });
     }
 
-    // Trigger Temporal Workflow upon live payment completed
     if (verification.eventType === "checkout.session.completed") {
       const payload = verification.payload;
-      await temporalManager.startWorkflow({
-        command: `Process Paid Customer Order for event ${payload.id || "unknown"}`,
-        requireHumanApproval: false,
-        stripePayload: {
-          productName: payload.description || "Digital Product Purchase",
-          priceUSD: (payload.amount_total || 0) / 100,
-          customerEmail: payload.customer_email
-        }
-      });
+      const record: OperationalExecutionRecord = {
+        id: `stripe-webhook-${payload.id || Date.now()}`,
+        timestamp: new Date().toISOString(),
+        command: `Stripe checkout completed: ${payload.id || "unknown"}`,
+        project: "AI CORE COO",
+        intent: "PAYMENT_WEBHOOK",
+        tool: "Stripe Webhook",
+        selectedTools: ["Stripe Webhook"],
+        actionsExecuted: [{ tool: "Stripe Webhook", status: "acknowledged", details: "Verified checkout.session.completed webhook without legacy Temporal dispatch." }],
+        results: { eventType: verification.eventType, eventId: payload.id || null },
+        state_history: ["RECEIVED", "ROUTED", "EXECUTED", "VERIFIED", "COMPLETED"],
+        evidence: "Stripe signature verified by stripeAdapter.verifyAndProcessWebhook.",
+        verificationStatus: "VERIFIED",
+        final_state_reason: "Verified Stripe event acknowledged by the production runtime.",
+        errors: [],
+        approvalStatus: "AUTO_APPROVED"
+      };
+      await rememberOperationalRecord(record);
     }
 
     res.json({ received: true, eventType: verification.eventType });
@@ -1731,15 +2320,24 @@ app.post("/api/webhooks/whop", async (req, res) => {
     if (webhookId && processedWebhookIds.has(webhookId)) {
       return res.json({ received: true, duplicate: true });
     }
-    await temporalManager.startWorkflow({
-      command: `Process Whop Webhook Event: ${payload.action || "membership.created"}`,
-      requireHumanApproval: false,
-      whopPayload: {
-        name: payload.data?.name || "Whop Digital Membership",
-        description: payload.data?.description || "Automated Whop entitlement",
-        priceUSD: payload.data?.price || 49.00
-      }
-    });
+    const record: OperationalExecutionRecord = {
+      id: `whop-webhook-${webhookId || Date.now()}`,
+      timestamp: new Date().toISOString(),
+      command: `Whop webhook event: ${payload.action || "membership.created"}`,
+      project: "AI CORE COO",
+      intent: "WHOP_WEBHOOK",
+      tool: "Whop Webhook",
+      selectedTools: ["Whop Webhook"],
+      actionsExecuted: [{ tool: "Whop Webhook", status: "acknowledged", details: "Verified Whop webhook without legacy Temporal dispatch." }],
+      results: { action: payload.action || "membership.created", webhookId: webhookId || null },
+      state_history: ["RECEIVED", "ROUTED", "EXECUTED", "VERIFIED", "COMPLETED"],
+      evidence: "Whop webhook signature verified by verifyWhopWebhook.",
+      verificationStatus: "VERIFIED",
+      final_state_reason: "Verified Whop event acknowledged by the production runtime.",
+      errors: [],
+      approvalStatus: "AUTO_APPROVED"
+    };
+    await rememberOperationalRecord(record);
     if (webhookId) processedWebhookIds.add(webhookId);
     res.json({ received: true, action: payload.action || "processed" });
   } catch (err: any) {

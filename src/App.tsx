@@ -11,10 +11,21 @@ import { CodingWorkspaceView } from './components/CodingWorkspaceView';
 import { ProjectsInheritanceView } from './components/ProjectsInheritanceView';
 import { LessonsLearnedView } from './components/LessonsLearnedView';
 import { ClinicDemoView } from './components/clinic/ClinicDemoView';
-import { initialUserProfile, initialMemoryItems, initialConnectors, initialWorkflows, initialProjects, initialLessonsLearned, initialAIModels, initialChatMessages, initialCommandTemplates } from './data/mockInitialData';
+import { AuthScreen } from './components/AuthScreen';
+import { initialUserProfile, initialMemoryItems, initialConnectors, initialWorkflows, initialLessonsLearned, initialAIModels, initialChatMessages, initialCommandTemplates } from './data/mockInitialData';
+import { canonicalPortfolioProjects as initialProjects } from './data/canonicalPortfolio';
 import { UserProfile, MemoryItem, Connector, Workflow, Project, LessonLearned, AIModelOption, ExecutionLog, ChatMessage, CommandTemplate } from './types';
 import { mapOperationalRecordsToExecutionLogs } from './utils/operationalLogs';
 import { apiFetch } from './auth/client';
+import { buildOperationalHistoryUrl } from './utils/operationalHistory';
+import { parseReadOnlyStatusResult } from './utils/n8nReadOnlyResponse';
+
+const isPasswordRecoveryRoute = () => {
+  if (typeof window === 'undefined') return false;
+  const query = new URLSearchParams(window.location.search);
+  const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+  return query.get('auth') === 'recovery' || query.get('type') === 'recovery' || hash.get('type') === 'recovery';
+};
 
 export default function App() {
   const [currentView, setCurrentView] = useState<NavView>('chat');
@@ -32,12 +43,46 @@ export default function App() {
   const [commandTemplates, setCommandTemplates] = useState<CommandTemplate[]>(initialCommandTemplates);
   const [isOnboardingOpen, setIsOnboardingOpen] = useState(false);
   const [isAgentLoading, setIsAgentLoading] = useState(false);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [passwordRecovery, setPasswordRecovery] = useState(() => isPasswordRecoveryRoute());
+  const [authenticated, setAuthenticated] = useState(false);
+  const [organizationId, setOrganizationId] = useState<string | null>(null);
+  const [pendingApproval, setPendingApproval] = useState<{ id: string; prompt: string } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (passwordRecovery) {
+      setAuthLoading(false);
+      return () => { cancelled = true; };
+    }
+    const loadAuthContext = async () => {
+      const response = await apiFetch('/api/auth/me');
+      const data = await response.json().catch(() => ({}));
+      const firstOrganization = Array.isArray(data?.organizations) ? data.organizations[0] : null;
+      if (!cancelled) {
+        setAuthenticated(response.ok === true && data?.authenticated === true);
+        setOrganizationId(firstOrganization?.id || null);
+        setAuthLoading(false);
+      }
+    };
+    void loadAuthContext().catch(() => {
+      if (!cancelled) {
+        setAuthenticated(false);
+        setOrganizationId(null);
+        setAuthLoading(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [passwordRecovery]);
 
   useEffect(() => {
     let cancelled = false;
     const loadOperationalHistory = async () => {
       try {
-        const response = await fetch('/api/agent/history?limit=50');
+        if (!organizationId) throw new Error('Authorized organization context is unavailable.');
+        const response = await apiFetch(buildOperationalHistoryUrl(organizationId, 50));
         if (!response.ok) throw new Error(`Operational history request failed with HTTP ${response.status}.`);
         const data = await response.json();
         if (!cancelled) setLogs(mapOperationalRecordsToExecutionLogs(Array.isArray(data.records) ? data.records : []));
@@ -46,23 +91,72 @@ export default function App() {
         if (!cancelled) setLogs([]);
       }
     };
-    void loadOperationalHistory();
+    if (authenticated) void loadOperationalHistory();
     return () => { cancelled = true; };
-  }, []);
+  }, [authenticated, organizationId]);
 
-  const handleSendMessage = async (text: string) => {
+  const handleSendMessage = async (text: string, approvalJobId?: string) => {
     const userMsg: ChatMessage = { id: `msg-${Date.now()}`, sender: 'user', content: text, timestamp: new Date().toISOString() };
     setMessages(prev => [...prev, userMsg]);
     setIsAgentLoading(true);
     try {
+      if (!authenticated || !organizationId) throw new Error('Your account is not linked to an authorized organization.');
+      if (!approvalJobId) {
+        const n8nResponse = await apiFetch('/api/agent/n8n-command', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ organization_id: organizationId, prompt: text }),
+        });
+        const n8nData = await n8nResponse.json().catch(() => ({}));
+        if (n8nResponse.status === 202 && n8nData?.status === 'WAITING_FOR_APPROVAL') {
+          const approvalLink = typeof n8nData.approvalUrl === 'string' && n8nData.approvalUrl.startsWith('https://')
+            ? '\n\n[Review and approve in n8n](' + n8nData.approvalUrl + ')'
+            : '';
+          setMessages(prev => [...prev, {
+            id: `msg-${Date.now() + 1}`,
+            sender: 'agent',
+            content: (n8nData.message || 'JARVIS sent the command to n8n.') + '\n\nStatus: WAITING_FOR_APPROVAL' + approvalLink,
+            timestamp: new Date().toISOString(),
+          }]);
+          return;
+        }
+        const shouldUseMainCommandRoute = n8nResponse.status === 409 && n8nData?.status === 'NOT_ROUTED';
+        if (!(shouldUseMainCommandRoute || (n8nResponse.status === 503 && n8nData?.status === 'UNCONFIGURED'))) {
+          throw new Error(typeof n8nData?.error === 'string' ? n8nData.error : 'n8n command bridge failed with HTTP ' + n8nResponse.status + '.');
+        }
+      }
       const response = await apiFetch('/api/agent/command', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: text, userProfile, activeProject, memoryContext: memoryItems.slice(0, 5), model: activeModel.id }),
+        body: JSON.stringify({ organization_id: organizationId, prompt: text, approvalJobId, userProfile, activeProject, memoryContext: memoryItems.slice(0, 5), model: activeModel.id }),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
         throw new Error(typeof data?.error === 'string' ? data.error : `Agent command failed with HTTP ${response.status}.`);
+      }
+
+      if (typeof data?.approvalJobId === 'string' && data.approvalJobId.trim()) {
+        setPendingApproval({ id: data.approvalJobId.trim(), prompt: text });
+        setMessages(prev => [...prev, {
+          id: `msg-${Date.now() + 1}`,
+          sender: 'agent',
+          content: data.content || 'Human approval is required before this action can execute.',
+          timestamp: new Date().toISOString(),
+          actionsTaken: data.actionsTaken
+        }]);
+        return;
+      }
+
+      const readOnlyStatusResult = parseReadOnlyStatusResult(data);
+      if (readOnlyStatusResult) {
+        setMessages(prev => [...prev, {
+          id: `msg-${Date.now() + 1}`,
+          sender: 'agent',
+          content: readOnlyStatusResult.content,
+          timestamp: new Date().toISOString(),
+        }]);
+        if (data.executionRecord) setLogs(prev => [...mapOperationalRecordsToExecutionLogs([data.executionRecord]), ...prev.filter(log => log.id !== data.executionRecord.id)]);
+        return;
       }
 
       const executionRecord = data.executionRecord;
@@ -73,15 +167,22 @@ export default function App() {
       const hasValidVerification = verificationStatus === 'VERIFIED' || verificationStatus === 'NOT_REQUIRED';
       const hasErrors = Array.isArray(executionRecord?.errors) && executionRecord.errors.length > 0;
       const executionVerified = hasExecutedState && hasEvidence && hasValidVerification && !hasErrors;
+      const answerOnly = !hasExecutedState
+        && verificationStatus === 'NOT_REQUIRED'
+        && !hasErrors
+        && typeof data.content === 'string'
+        && data.content.trim().length > 0;
 
-      if (!executionVerified) {
+      if (!executionVerified && !answerOnly) {
         throw new Error('JARVIS command completed without sufficient execution evidence. Verification is pending.');
       }
 
       const agentMsg: ChatMessage = {
         id: `msg-${Date.now() + 1}`,
         sender: 'agent',
-        content: data.content || 'Command completed with recorded execution evidence.',
+        content: answerOnly
+          ? `${data.content}\n\nℹ️ No external action was executed; this is a response only, not a verified project change.`
+          : data.content || 'Command completed with recorded execution evidence.',
         timestamp: new Date().toISOString(),
         thoughtProcess: data.thoughtProcess,
         actionsTaken: data.actionsTaken
@@ -123,10 +224,65 @@ export default function App() {
   const handleDeleteCommandTemplate = (templateId: string) => setCommandTemplates(prev => prev.filter(t => t.id !== templateId));
   const handleTogglePinCommandTemplate = (templateId: string) => setCommandTemplates(prev => prev.map(t => t.id === templateId ? { ...t, isPinned: !t.isPinned } : t));
 
+  if (authLoading) {
+    return <main className="min-h-screen bg-zinc-950 text-zinc-100 flex items-center justify-center font-sans"><p className="text-sm text-zinc-400">Verifying secure session…</p></main>;
+  }
+
+  if (passwordRecovery) {
+    return <AuthScreen initialMode="recovery" onRecoveryComplete={() => {
+      setPasswordRecovery(false);
+      setAuthenticated(false);
+      setOrganizationId(null);
+    }} />;
+  }
+  if (!authenticated) return <AuthScreen />;
+
+  const approvePendingAction = async () => {
+    if (!pendingApproval) return;
+    try {
+      const response = await apiFetch('/api/agent/approval', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ organization_id: organizationId, approvalJobId: pendingApproval.id }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || data?.status !== 'APPROVED') throw new Error(data?.error || 'Approval failed');
+      const approved = pendingApproval;
+      setPendingApproval(null);
+      await handleSendMessage(approved.prompt, approved.id);
+    } catch (error) {
+      console.error('Approval failed:', error);
+      setMessages(prev => [...prev, {
+        id: `msg-${Date.now() + 1}`,
+        sender: 'agent',
+        content: 'Approval could not be recorded safely. No sensitive action was executed.',
+        timestamp: new Date().toISOString()
+      }]);
+    }
+  };
+
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col font-sans selection:bg-emerald-500 selection:text-zinc-950">
+    <div className="jarvis-shell relative min-h-screen text-zinc-100 flex flex-col font-sans selection:bg-emerald-500 selection:text-zinc-950">
+      <div className="jarvis-grid absolute inset-x-0 top-0 h-[38rem]" aria-hidden="true" />
+      {pendingApproval && (
+        <div className="border-b border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
+          <div className="mx-auto flex max-w-7xl items-center justify-between gap-4">
+            <div>
+              <strong>Human approval required.</strong>
+              <span className="ml-2 text-amber-200/80">No sensitive side-effect has been executed.</span>
+            </div>
+            <button
+              type="button"
+              onClick={approvePendingAction}
+              className="rounded-lg bg-amber-100 px-4 py-2 text-xs font-bold text-zinc-950 hover:bg-white"
+            >
+              Approve & Execute
+            </button>
+          </div>
+        </div>
+      )}
       <Navbar activeModel={activeModel} models={models} onSelectModel={setActiveModel} activeProject={activeProject} projects={projects} onSelectProject={setActiveProject} onOpenOnboarding={() => setIsOnboardingOpen(true)} onOpenCommandCenter={() => setCurrentView('chat')} />
-      <div className="mx-auto w-full max-w-7xl border-x border-b border-emerald-500/20 bg-emerald-500/5 px-4 py-2 text-center text-[11px] font-medium tracking-wide text-emerald-200">FREE-FIRST AI ROUTING • VERIFY BEFORE DONE • PAID ROUTES REQUIRE EXPLICIT APPROVAL</div>
+      <div className="relative mx-auto w-full max-w-7xl border-x border-b border-emerald-300/15 bg-emerald-300/[0.045] px-4 py-2 text-center text-[11px] font-medium tracking-[0.08em] text-emerald-100/80">FREE-FIRST AI ROUTING <span className="mx-2 text-emerald-300/40">•</span> VERIFY BEFORE DONE <span className="mx-2 text-emerald-300/40">•</span> PAID ROUTES REQUIRE EXPLICIT APPROVAL</div>
       <div className="flex-1 max-w-7xl w-full mx-auto flex flex-col md:flex-row">
         <Sidebar currentView={currentView} onSelectView={setCurrentView} memoryCount={memoryItems.length} connectorsCount={connectors.length} workflowsCount={workflows.length} lessonsCount={lessons.length} />
         <main className="flex-1 p-4 md:p-6 overflow-y-auto">

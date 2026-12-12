@@ -29,23 +29,88 @@ jobs:
       - name: Install MemPalace
         run: python -m pip install 'mempalace==3.9.0'
 
+      - name: Build
+        run: npm run build
+
       - name: Lint / typecheck
         run: npm run lint
 
-      - name: Build
-        run: npm run build
+      - name: Vercel API routing regression test
+        run: npm run test:vercel-routing
+
+      - name: Workflow Studio must not fabricate live success
+        run: node --test tests/workflow-studio-no-fake-success.test.mjs
+      - name: Auth E2E gate requires both tenant fixtures
+        run: node --test tests/auth-e2e-gate.test.mjs
+
+      - name: n8n command bridge contract test
+        run: npm run test:n8n-bridge
+
+      - name: read-only status result rendering test
+        run: npm run test:read-only-status-result
+
+      - name: n8n approval routing policy test
+        run: npm run test:n8n-command-policy
+
+      - name: n8n authenticated health probe contract test
+        run: npm run test:n8n-health
+
+      - name: Personal-mode authentication fail-closed test
+        run: npm run test:auth-personal-mode
+
+      - name: Live authenticated E2E (approval authorization)
+        env:
+          AUTH_E2E_SUPABASE_URL: ${{ secrets.AUTH_E2E_SUPABASE_URL }}
+          AUTH_E2E_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.AUTH_E2E_SUPABASE_PUBLISHABLE_KEY }}
+          AUTH_E2E_TEST_EMAIL: ${{ secrets.AUTH_E2E_TEST_EMAIL }}
+          AUTH_E2E_TEST_PASSWORD: ${{ secrets.AUTH_E2E_TEST_PASSWORD }}
+          AUTH_E2E_MEMBER_ORG_ID: ${{ secrets.AUTH_E2E_MEMBER_ORG_ID }}
+          AUTH_E2E_NON_MEMBER_ORG_ID: ${{ secrets.AUTH_E2E_NON_MEMBER_ORG_ID }}
+        shell: bash
+        run: |
+          if [[ -n "$AUTH_E2E_SUPABASE_URL" && -n "$AUTH_E2E_SUPABASE_PUBLISHABLE_KEY" && -n "$AUTH_E2E_TEST_EMAIL" && -n "$AUTH_E2E_TEST_PASSWORD" && -n "$AUTH_E2E_MEMBER_ORG_ID" && -n "$AUTH_E2E_NON_MEMBER_ORG_ID" ]]; then
+            npm run test:auth-e2e
+          else
+            echo "::notice title=Live Auth E2E skipped::All six AUTH_E2E test-only secrets, including member and non-member organization IDs, are required; live authentication, approval authorization, and cross-tenant denial remain unverified."
+          fi
+
+      - name: Live free-first model route readiness test
+        run: npm run test:live-model-route
 
       - name: Free-first OmniRoute router test
         run: npm run test:free-first-router
 
+      - name: Live free-first provider route fails closed without credentials
+        run: npm run test:free-first-live-route
+
       - name: Jarvis route summary test
         run: npm run test:jarvis-route
 
+      - name: Production guardrails test
+        run: npm run test:production-guardrails
+
       - name: Operational log mapping test
         run: npm run test:operational-logs
+      - name: Execution history persistence truthfulness test
+        run: node --import tsx --test --test-concurrency=1 tests/execution-history-status.test.ts
+
+      - name: Operational history organization context test
+        run: npm run test:operational-history-context
 
       - name: Persistence tenant context test
         run: npm run test:persistence-context
+
+      - name: OpenAI Responses adapter test
+        run: node --import tsx --test --test-concurrency=1 tests/openai.test.ts
+
+      - name: Database intent and verification truthfulness test
+        run: node --import tsx --test --test-concurrency=1 tests/database-intent-verification.test.ts
+      - name: Deterministic system health fallback test
+        run: node --import tsx --test --test-concurrency=1 tests/system-health.test.ts
+      - name: Canonical portfolio context test
+        run: node --import tsx --test --test-concurrency=1 tests/portfolio-context.test.ts
+      - name: Scholarship discovery intent and evidence test
+        run: node --import tsx --test --test-concurrency=1 tests/scholarship-discovery.test.ts
 
       - name: Telegram transport test
         run: npm run test:telegram
@@ -61,6 +126,3 @@ jobs:
 
       - name: Browser Use adapter contract test
         run: node --import tsx --test --test-concurrency=1 tests/browser-use-adapter.test.ts
-
-      - name: Browser Use Temporal workflow test
-        run: npm run test:browser-use-temporal

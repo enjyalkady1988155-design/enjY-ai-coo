@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calculateQualificationScore, geminiGenerateContentActivity, recordMemoryActivity } from '../temporal-proof/activities.ts';
+import { calculateQualificationScore, executeDeterministicActivity, geminiGenerateContentActivity, recordMemoryActivity, verifyEvidence } from '../src/execution/guardrails.ts';
 
 const originalNodeEnv = process.env.NODE_ENV;
 const originalRequireLive = process.env.REQUIRE_LIVE_DEPENDENCIES;
@@ -46,6 +46,16 @@ test('Gemini activity fails closed when live dependencies are required and crede
   );
 });
 
+test('deterministic execution simulator fails closed in production', async () => {
+  process.env.NODE_ENV = 'production';
+  delete process.env.REQUIRE_LIVE_DEPENDENCIES;
+
+  await assert.rejects(
+    () => executeDeterministicActivity({ command: 'production simulator guardrail' }),
+    /DETERMINISTIC_EXECUTION_SIMULATOR_UNAVAILABLE_IN_PRODUCTION/,
+  );
+});
+
 test('Gemini simulation remains available only outside production mode', async () => {
   process.env.NODE_ENV = 'test';
   delete process.env.REQUIRE_LIVE_DEPENDENCIES;
@@ -62,4 +72,16 @@ test('memory activity fails closed instead of inventing durable persistence in p
     () => recordMemoryActivity({ testId: 'production-memory-test', finalState: 'COMPLETED', history: ['COMPLETED'] }),
     /DURABLE_MEMORY_UNAVAILABLE/,
   );
+});
+
+test('evidence gate rejects execution-result self-attestation without independent verification', async () => {
+  const result = await verifyEvidence({ executionResult: "Email sent successfully", source: "activity-result" });
+  assert.equal(result.verified, false);
+  assert.equal(result.proofRecord, "INDEPENDENT_VERIFICATION_REQUIRED");
+});
+
+test('evidence gate accepts only an explicit independent verification source', async () => {
+  const result = await verifyEvidence({ executionResult: "Email sent successfully", evidence: "Email sent successfully", source: "independent-verification" });
+  assert.equal(result.verified, true);
+  assert.match(result.proofRecord, /PROOF_VERIFIED_INDEPENDENT_VERIFICATION/);
 });
