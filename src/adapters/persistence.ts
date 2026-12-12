@@ -50,8 +50,18 @@ function getSupabaseConfig(): SupabaseConfig | null {
 }
 
 function getAuthenticatedPersistenceHeaders(config: SupabaseConfig, accessToken: string): Record<string, string> {
+  // Personal Mode authenticates server-side with the Supabase secret/service-role key.
+  // Mirror the Supabase client behavior for that path instead of sending a publishable
+  // apikey alongside a secret bearer token (which the REST gateway rejects with 401).
+  const serverSecret = (
+    process.env.SUPABASE_SECRET_KEY ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    ''
+  ).trim();
+  const persistenceKey = serverSecret && accessToken === serverSecret ? serverSecret : config.key;
+
   return {
-    apikey: config.key,
+    apikey: persistenceKey,
     Authorization: `Bearer ${accessToken}`,
     'Content-Type': 'application/json',
   };
@@ -79,6 +89,61 @@ function auditStatus(record: OperationalRecordLike): 'success' | 'warning' | 'fa
   if (record.verificationStatus === 'FAILED' || record.errors.length > 0) return 'failed';
   if (record.approvalStatus === 'REQUIRES_HUMAN_APPROVAL') return 'warning';
   return 'success';
+}
+
+export interface ApprovalAuditEventInput {
+  approvalJobId: string;
+  decision: 'APPROVED';
+  phase: 'decision_authorized_before_state_transition' | 'state_transition_completed';
+}
+
+/** Persist a separate, tenant-scoped audit event for human approval decisions. */
+export async function persistApprovalAuditEvent(input: ApprovalAuditEventInput): Promise<PersistenceResult> {
+  const config = getSupabaseConfig();
+  if (!config) return { persisted: false, source: 'memory', error: 'Supabase runtime credentials are not configured.' };
+
+  const context = getPersistenceContext();
+  if (!context) return { persisted: false, source: 'memory', error: 'Authenticated tenant persistence context is unavailable.' };
+
+  const timestamp = new Date().toISOString();
+  const metadata = {
+    event: 'human_approval_decision',
+    approvalJobId: input.approvalJobId,
+    decision: input.decision,
+    phase: input.phase,
+    actorUserId: context.userId,
+    organizationId: context.organizationId,
+  };
+  const body = {
+    organization_id: context.organizationId,
+    user_id: context.userId,
+    title: `HUMAN APPROVAL ${input.decision}`,
+    description: `Approval decision recorded at phase ${input.phase}.`,
+    type: 'human_approval_decision',
+    status: input.phase === 'state_transition_completed' ? 'success' : 'warning',
+    event_metadata: metadata,
+    workflow_name: 'JARVIS Approval Gate',
+    execution_id: input.approvalJobId,
+    provider: 'ai_core_runtime',
+    payload_hash: createHash('sha256').update(JSON.stringify(metadata)).digest('hex'),
+    completed_at: timestamp,
+  };
+
+  try {
+    const response = await fetch(`${config.url}/rest/v1/audit_logs`, {
+      method: 'POST',
+      headers: { ...getAuthenticatedPersistenceHeaders(config, context.accessToken), Prefer: 'return=representation' },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      return { persisted: false, source: 'memory', error: `Supabase approval audit write returned HTTP ${response.status}.` };
+    }
+    const data = await response.json().catch(() => []);
+    const recordId = Array.isArray(data) && data[0]?.id ? String(data[0].id) : undefined;
+    return { persisted: true, source: 'supabase', recordId };
+  } catch (error: any) {
+    return { persisted: false, source: 'memory', error: `Supabase approval audit write failed: ${error?.message || 'unknown error'}` };
+  }
 }
 
 export async function persistOperationalRecord(record: OperationalRecordLike): Promise<PersistenceResult> {

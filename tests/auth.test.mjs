@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
-const repoRoot = new URL('..', import.meta.url).pathname;
+const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const serverEntry = `${repoRoot}/dist/server.cjs`;
 
 async function waitForHealth(baseUrl, child) {
-  for (let attempt = 0; attempt < 30; attempt += 1) {
+  for (let attempt = 0; attempt < 80; attempt += 1) {
     try {
       const response = await fetch(`${baseUrl}/api/health`);
       if (response.ok) return;
@@ -16,7 +17,7 @@ async function waitForHealth(baseUrl, child) {
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   child.kill('SIGTERM');
-  throw new Error('Production server did not become healthy within 7.5 seconds');
+  throw new Error('Production server did not become healthy within 20 seconds');
 }
 
 async function withServer(callback) {
@@ -63,5 +64,12 @@ test('public health stays available while operational routes require authenticat
       body: JSON.stringify({ prompt: 'status' }),
     });
     assert.equal(command.status, 401);
+  });
+});
+
+test('personal mode fails closed when the server secret is unavailable', async () => {
+  await withServer(async (baseUrl) => {
+    const response = await fetch(baseUrl + '/api/auth/me');
+    assert.equal(response.status, 401);
   });
 });

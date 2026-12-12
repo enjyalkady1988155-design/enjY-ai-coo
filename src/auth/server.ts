@@ -1,4 +1,3 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
 import { createClient, type SupabaseClient, type User } from "@supabase/supabase-js";
 import type { NextFunction, Request, Response } from "express";
 import { runPersistenceContext } from "../adapters/request-context";
@@ -45,6 +44,36 @@ function getServerSecretKey(): string | null {
   return secret || null;
 }
 
+export function isPersonalModeEnabled(): boolean {
+  return process.env.JARVIS_PERSONAL_MODE === "true";
+}
+
+async function authenticatePersonalModeRequest(): Promise<AuthContext | null> {
+  if (!isPersonalModeEnabled()) return null;
+
+  const config = getRuntimeConfig();
+  const serverSecret = getServerSecretKey();
+  if (!config || !serverSecret) return null;
+
+  const admin = createClient(config.url, serverSecret, {
+    auth: { autoRefreshToken: false, persistSession: false, detectSessionInUrl: false },
+  });
+
+  const { data: membership, error: membershipError } = await admin
+    .from("organization_members")
+    .select("organization_id, user_id, role")
+    .order("created_at", { ascending: true })
+    .limit(1)
+    .maybeSingle();
+
+  if (membershipError || !membership?.user_id || !membership?.organization_id) return null;
+
+  const { data: userData, error: userError } = await admin.auth.admin.getUserById(String(membership.user_id));
+  if (userError || !userData.user) return null;
+
+  return { user: userData.user, accessToken: serverSecret, supabase: admin };
+}
+
 async function authenticateTrustedTelegramRequest(req: Request): Promise<AuthContext | null> {
   if (req.header("x-jarvis-internal") !== "telegram") return null;
   const serverSecret = getServerSecretKey();
@@ -75,65 +104,10 @@ async function authenticateTrustedTelegramRequest(req: Request): Promise<AuthCon
   return { user: userData.user, accessToken: serverSecret, supabase: admin };
 }
 
-function isTemporalRequest(req: Request): boolean {
-  return req.path.startsWith("/temporal") || req.originalUrl.includes("/api/temporal");
-}
-
-function getTemporalOwnershipSecret(): string | null {
-  const secret = (
-    process.env.TEMPORAL_WORKFLOW_OWNERSHIP_SECRET ||
-    process.env.SUPABASE_SECRET_KEY ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    ""
-  ).trim();
-  return secret || null;
-}
-
-function signTemporalWorkflowId(organizationId: string, workflowId: string): string | null {
-  const secret = getTemporalOwnershipSecret();
-  if (!secret) return null;
-  const signature = createHmac("sha256", secret)
-    .update(`${organizationId}.${workflowId}`)
-    .digest("base64url");
-  return `t:${organizationId}:${workflowId}:${signature}`;
-}
-
-function unwrapTemporalWorkflowId(value: string, organizationId: string): string | null {
-  const raw = String(value || "").trim();
-  const match = raw.match(/^t:([0-9a-f-]{36}):([^:]+):([A-Za-z0-9_-]+)$/i);
-  if (!match) return null;
-  const [, signedOrganizationId, workflowId, suppliedSignature] = match;
-  if (signedOrganizationId.toLowerCase() !== organizationId.toLowerCase()) return null;
-
-  const secret = getTemporalOwnershipSecret();
-  if (!secret) return null;
-  const expectedSignature = createHmac("sha256", secret)
-    .update(`${organizationId}.${workflowId}`)
-    .digest("base64url");
-
-  const supplied = Buffer.from(suppliedSignature);
-  const expected = Buffer.from(expectedSignature);
-  if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) return null;
-  return workflowId;
-}
-
-function installTemporalResponseBinding(req: Request, res: Response, organizationId: string): void {
-  if (!isTemporalRequest(req)) return;
-  const originalJson = res.json.bind(res);
-  res.json = ((body: any) => {
-    if (body && typeof body === "object" && typeof body.workflowId === "string") {
-      const signedWorkflowId = signTemporalWorkflowId(organizationId, body.workflowId);
-      if (signedWorkflowId) {
-        body = { ...body, workflowId: signedWorkflowId };
-      } else if (process.env.NODE_ENV === "production") {
-        return originalJson({ success: false, error: "Temporal workflow ownership signing is not configured." });
-      }
-    }
-    return originalJson(body);
-  }) as Response["json"];
-}
-
 export async function authenticateRequest(req: Request): Promise<AuthContext | null> {
+  const personalModeAuth = await authenticatePersonalModeRequest();
+  if (personalModeAuth) return personalModeAuth;
+
   const trustedTelegramAuth = await authenticateTrustedTelegramRequest(req);
   if (trustedTelegramAuth) return trustedTelegramAuth;
 
@@ -229,28 +203,7 @@ export async function requireOrganizationAccess(req: Request, res: Response, nex
   res.locals.organizationId = access.organizationId;
   res.locals.organizationRole = access.role;
 
-  if (isTemporalRequest(req)) {
-    const workflowIdParam = String(req.params?.workflowId || "").trim();
-    if (workflowIdParam) {
-      const workflowId = unwrapTemporalWorkflowId(workflowIdParam, access.organizationId);
-      if (!workflowId) {
-        const allowLegacy = process.env.NODE_ENV !== "production" && process.env.ALLOW_LEGACY_TEMPORAL_WORKFLOW_IDS === "true";
-        if (!allowLegacy) {
-          res.status(403).json({ success: false, error: "Temporal workflow ownership proof is invalid or missing." });
-          return;
-        }
-      } else {
-        req.params.workflowId = workflowId;
-      }
-    }
 
-    if (process.env.NODE_ENV === "production" && !getTemporalOwnershipSecret()) {
-      res.status(503).json({ success: false, error: "Temporal workflow ownership signing is not configured." });
-      return;
-    }
-
-    installTemporalResponseBinding(req, res, access.organizationId);
-  }
 
   return runPersistenceContext(
     {
