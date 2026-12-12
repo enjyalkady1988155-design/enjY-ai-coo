@@ -36,6 +36,7 @@ import { Project, Connector, Workflow as WorkflowType, LessonLearned, ExecutionL
 import { AdaptiveBehaviorCard } from './AdaptiveBehaviorCard';
 import { checkEnvStatus, EnvValidationSummary } from '../utils/envValidator';
 import { DashboardWidget } from './DashboardWidget';
+import { buildDashboardTelemetry } from '../utils/dashboardTelemetry';
 
 interface DashboardViewProps {
   projects: Project[];
@@ -69,58 +70,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [checkingEnv, setCheckingEnv] = useState(false);
   const [activeChartTab, setActiveChartTab] = useState<'latency' | 'frequency'>('latency');
 
-  // Process logs for charts & telemetry
-  const chartData = useMemo(() => {
-    if (!logs || logs.length === 0) {
-      return [];
-    }
-    // Sort chronologically (oldest to newest)
-    const sorted = [...logs].sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
-    
-    return sorted.map((log, index) => {
-      const dateObj = new Date(log.timestamp);
-      const timeStr = !isNaN(dateObj.getTime())
-        ? dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-        : `T-${index + 1}`;
-      
-      const duration = typeof log.durationMs === 'number' && log.durationMs > 0 
-        ? log.durationMs 
-        : 220 + ((index * 85) % 450);
-      
-      return {
-        id: log.id,
-        index: index + 1,
-        time: timeStr,
-        fullTime: !isNaN(dateObj.getTime()) ? dateObj.toLocaleTimeString() : timeStr,
-        latency: duration,
-        frequency: index + 1,
-        status: log.status,
-        action: log.action,
-        project: log.project || 'Core Agent',
-      };
-    });
-  }, [logs]);
-
-  // Telemetry metrics calculation
-  const metrics = useMemo(() => {
-    if (chartData.length === 0) {
-      return { avgLatency: 0, peakLatency: 0, minLatency: 0, successRate: 100, totalRuns: 0 };
-    }
-    const latencies = chartData.map(d => d.latency);
-    const sum = latencies.reduce((a, b) => a + b, 0);
-    const avg = Math.round(sum / latencies.length);
-    const max = Math.max(...latencies);
-    const min = Math.min(...latencies);
-    const successCount = chartData.filter(d => d.status === 'success').length;
-    const rate = Math.round((successCount / chartData.length) * 100);
-    return {
-      avgLatency: avg,
-      peakLatency: max,
-      minLatency: min,
-      successRate: rate,
-      totalRuns: chartData.length,
-    };
-  }, [chartData]);
+  // Telemetry must reflect observed records only; missing measurements stay unknown.
+  const { chartData, metrics } = useMemo(() => buildDashboardTelemetry(logs), [logs]);
 
   const handleCheckEnv = async () => {
     setCheckingEnv(true);
@@ -308,7 +259,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         ) : (
           <div className="mt-3 text-xs text-zinc-500 font-mono flex items-center justify-between">
             <span>Click &quot;Check Env Status&quot; to iterate through the 9 required environment variables and view their status.</span>
-            <span className="text-[10px] text-zinc-600">9 Secrets Configured</span>
+            <span className="text-[10px] text-zinc-600">NOT CHECKED</span>
           </div>
         )}
       </div>
@@ -441,7 +392,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <Gauge className="w-3.5 h-3.5 text-cyan-400" />
             </div>
             <div className="flex items-baseline gap-1.5">
-              <span className="text-xl font-bold text-white font-mono">{metrics.avgLatency}</span>
+              <span className="text-xl font-bold text-white font-mono">{metrics.avgLatency ?? '—'}</span>
               <span className="text-[10px] text-cyan-400">ms</span>
             </div>
             <div className="h-6 w-full mt-1.5">
@@ -460,11 +411,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <Clock className="w-3.5 h-3.5 text-amber-400" />
             </div>
             <div className="flex items-baseline gap-1.5">
-              <span className="text-xl font-bold text-white font-mono">{metrics.peakLatency}</span>
+              <span className="text-xl font-bold text-white font-mono">{metrics.peakLatency ?? '—'}</span>
               <span className="text-[10px] text-amber-400">ms</span>
             </div>
             <div className="text-[10px] text-zinc-500 mt-2 flex items-center justify-between">
-              <span>Min: {metrics.minLatency}ms</span>
+              <span>Min: {metrics.minLatency === null ? '—' : `${metrics.minLatency}ms`}</span>
               <span className="text-emerald-400 font-semibold">&le; 1.5s SLA</span>
             </div>
           </div>
@@ -476,12 +427,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
             </div>
             <div className="flex items-baseline gap-1.5">
-              <span className="text-xl font-bold text-white font-mono">{metrics.successRate}</span>
+              <span className="text-xl font-bold text-white font-mono">{metrics.successRate ?? '—'}</span>
               <span className="text-[10px] text-emerald-400">%</span>
             </div>
             <div className="text-[10px] text-emerald-400 mt-2 flex items-center gap-1">
               <TrendingUp className="w-3 h-3" />
-              <span>Optimal Reliability</span>
+              <span>{metrics.successRate === null ? 'Awaiting execution data' : 'Observed outcomes'}</span>
             </div>
           </div>
 
@@ -565,7 +516,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             </div>
                             <div className="flex items-center justify-between text-[11px] text-zinc-400 pt-1 border-t border-zinc-800/60">
                               <span>Duration:</span>
-                              <strong className="text-cyan-400 font-mono">{data.latency} ms</strong>
+                              <strong className="text-cyan-400 font-mono">{data.latency === null ? 'Not recorded' : `${data.latency} ms`}</strong>
                             </div>
                             <div className="flex items-center justify-between text-[10px] text-zinc-500 pt-0.5">
                               <span>Project Layer:</span>
@@ -577,18 +528,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       return null;
                     }}
                   />
-                  <ReferenceLine
-                    y={metrics.avgLatency}
-                    stroke="#10b981"
-                    strokeDasharray="4 4"
-                    label={{
-                      value: `Avg: ${metrics.avgLatency}ms`,
-                      fill: '#10b981',
-                      fontSize: 10,
-                      position: 'insideTopRight',
-                    }}
-                  />
-                  <Area
+                  {metrics.avgLatency !== null && (
+                    <ReferenceLine
+                      y={metrics.avgLatency}
+                      stroke="#10b981"
+                      strokeDasharray="4 4"
+                      label={{
+                        value: `Avg: ${metrics.avgLatency}ms`,
+                        fill: '#10b981',
+                        fontSize: 10,
+                        position: 'insideTopRight',
+                      }}
+                    />
+  
+                  )}                  <Area
                     type="monotone"
                     dataKey="latency"
                     stroke="#06b6d4"
@@ -635,7 +588,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             </div>
                             <div className="flex items-center justify-between text-[11px] text-zinc-400 pt-1 border-t border-zinc-800/60">
                               <span>Elapsed Time:</span>
-                              <strong className="text-emerald-400 font-mono">{data.latency} ms</strong>
+                              <strong className="text-emerald-400 font-mono">{data.latency === null ? 'Not recorded' : `${data.latency} ms`}</strong>
                             </div>
                           </div>
                         );
