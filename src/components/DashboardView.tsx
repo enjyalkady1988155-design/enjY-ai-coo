@@ -540,8 +540,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         position: 'insideTopRight',
                       }}
                     />
-  
-                  )}                  <Area
+                  )}
+                  <Area
                     type="monotone"
                     dataKey="latency"
                     stroke="#06b6d4"
